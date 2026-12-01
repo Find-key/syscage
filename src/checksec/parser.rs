@@ -5,14 +5,42 @@ use goblin::elf::note;
 use goblin::elf::program_header;
 use goblin::elf::Elf;
 use goblin::Object;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
-use super::model::{ChecksecReport, RelroStatus, Status};
+use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
+
+const MAX_ELF_FILE_SIZE: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn analyze(path: impl AsRef<Path>) -> Result<ChecksecReport> {
     let path = path.as_ref().to_path_buf();
-    let data = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let metadata =
+        fs::metadata(&path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if metadata.len() > MAX_ELF_FILE_SIZE {
+        bail!(
+            "{} is too large ({} bytes, limit {} bytes)",
+            path.display(),
+            metadata.len(),
+            MAX_ELF_FILE_SIZE
+        );
+    }
+
+    let file = File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut data = Vec::with_capacity(metadata.len().min(MAX_ELF_FILE_SIZE) as usize);
+    file.take(MAX_ELF_FILE_SIZE + 1)
+        .read_to_end(&mut data)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if data.len() as u64 > MAX_ELF_FILE_SIZE {
+        bail!(
+            "{} exceeds maximum supported size ({} bytes)",
+            path.display(),
+            MAX_ELF_FILE_SIZE
+        );
+    }
 
     let elf = match Object::parse(&data)
         .with_context(|| format!("failed to parse {}", path.display()))?
@@ -80,8 +108,17 @@ fn detect_relro(elf: &Elf<'_>) -> RelroStatus {
     }
 }
 
+fn is_static_stripped(elf: &Elf<'_>) -> bool {
+    elf.dynamic.is_none() && elf.dynsyms.is_empty() && elf.syms.is_empty()
+}
+
 fn detect_canary(elf: &Elf<'_>) -> Status {
+    if is_static_stripped(elf) {
+        return Status::Unknown;
+    }
+
     let has_canary = referenced_dyn_symbol_names(elf).any(is_canary_symbol)
+        || (elf.dynamic.is_none() && defined_symbol_names(elf).any(is_canary_symbol))
         || (defined_symbol_names(elf).any(|name| name == "__stack_chk_fail")
             && defined_symbol_names(elf).any(|name| name == "__stack_chk_fail_local"));
 
@@ -92,56 +129,85 @@ fn detect_canary(elf: &Elf<'_>) -> Status {
     }
 }
 
+fn collect_x86_cet_features<'a>(
+    notes: impl Iterator<Item = goblin::error::Result<note::Note<'a>>>,
+    little_endian: bool,
+    alignment: usize,
+    features: &mut Option<u32>,
+) {
+    const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
+
+    for note_result in notes {
+        let Ok(note) = note_result else {
+            continue;
+        };
+        if note.name != "GNU" || note.n_type != note::NT_GNU_PROPERTY_TYPE_0 {
+            continue;
+        }
+
+        let mut offset = 0usize;
+        while let Some(header_end) = offset.checked_add(8) {
+            if header_end > note.desc.len() {
+                break;
+            }
+            let property_type = read_u32(&note.desc[offset..offset + 4], little_endian);
+            let data_size = read_u32(&note.desc[offset + 4..header_end], little_endian) as usize;
+            offset = header_end;
+
+            let Some(data_end) = offset.checked_add(data_size) else {
+                break;
+            };
+            if data_end > note.desc.len() {
+                break;
+            }
+
+            if property_type == GNU_PROPERTY_X86_FEATURE_1_AND && data_size >= 4 {
+                let value = read_u32(&note.desc[offset..offset + 4], little_endian);
+                *features = Some(match *features {
+                    Some(current) => current & value,
+                    None => value,
+                });
+            }
+
+            offset = data_end;
+            let padding = offset % alignment;
+            if padding != 0 {
+                let Some(aligned) = offset.checked_add(alignment - padding) else {
+                    break;
+                };
+                offset = aligned;
+            }
+        }
+    }
+}
+
 fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     if elf.header.e_machine != header::EM_X86_64 && elf.header.e_machine != header::EM_386 {
         return (Status::Unknown, Status::Unknown);
     }
 
-    const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
     const GNU_PROPERTY_X86_FEATURE_1_IBT: u32 = 1 << 0;
     const GNU_PROPERTY_X86_FEATURE_1_SHSTK: u32 = 1 << 1;
 
-    let mut features = 0u32;
+    let mut features = None;
     let alignment = if elf.is_64 { 8 } else { 4 };
 
-    if let Some(notes) = elf.iter_note_sections(data, Some(".note.gnu.property")) {
-        for note_result in notes {
-            let Ok(note) = note_result else {
-                continue;
-            };
-            if note.name != "GNU" || note.n_type != note::NT_GNU_PROPERTY_TYPE_0 {
-                continue;
-            }
-
-            let mut offset = 0usize;
-            while offset + 8 <= note.desc.len() {
-                let property_type = read_u32(&note.desc[offset..offset + 4], elf.little_endian);
-                let data_size = read_u32(&note.desc[offset + 4..offset + 8], elf.little_endian) as usize;
-                offset += 8;
-
-                if offset + data_size > note.desc.len() {
-                    break;
-                }
-
-                if property_type == GNU_PROPERTY_X86_FEATURE_1_AND && data_size >= 4 {
-                    features |= read_u32(&note.desc[offset..offset + 4], elf.little_endian);
-                }
-
-                offset += data_size;
-                let padding = offset % alignment;
-                if padding != 0 {
-                    offset += alignment - padding;
-                }
-            }
+    if let Some(notes) = elf.iter_note_headers(data) {
+        collect_x86_cet_features(notes, elf.little_endian, alignment, &mut features);
+    }
+    if features.is_none() {
+        if let Some(notes) = elf.iter_note_sections(data, Some(".note.gnu.property")) {
+            collect_x86_cet_features(notes, elf.little_endian, alignment, &mut features);
         }
     }
 
-    let ibt = if features & GNU_PROPERTY_X86_FEATURE_1_IBT != 0 {
+    let feature_bits = features.unwrap_or(0);
+    let ibt = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_IBT != 0 {
         Status::Enabled
     } else {
         Status::Disabled
     };
-    let shstk = if features & GNU_PROPERTY_X86_FEATURE_1_SHSTK != 0 {
+    let shstk = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_SHSTK != 0 {
         Status::Enabled
     } else {
         Status::Disabled
@@ -160,28 +226,58 @@ fn read_u32(bytes: &[u8], little_endian: bool) -> u32 {
 }
 
 fn detect_nx(elf: &Elf<'_>) -> Status {
-    let gnu_stack = elf
+    let mut saw_gnu_stack = false;
+    for ph in &elf.program_headers {
+        if ph.p_type == program_header::PT_GNU_STACK {
+            saw_gnu_stack = true;
+            if ph.p_flags & program_header::PF_X != 0 {
+                return Status::Disabled;
+            }
+        }
+    }
+    if saw_gnu_stack {
+        return Status::Enabled;
+    }
+
+    let has_load = elf
         .program_headers
         .iter()
-        .find(|ph| ph.p_type == program_header::PT_GNU_STACK);
-
-    match gnu_stack {
-        Some(ph) if ph.p_flags & program_header::PF_X != 0 => Status::Disabled,
-        Some(_) => Status::Enabled,
-        None => Status::Unknown,
+        .any(|ph| ph.p_type == program_header::PT_LOAD);
+    if !has_load {
+        return Status::Unknown;
     }
-}
 
-fn detect_pie(elf: &Elf<'_>) -> Status {
-    match elf.header.e_type {
-        header::ET_DYN => Status::Enabled,
-        header::ET_EXEC => Status::Disabled,
+    match elf.header.e_machine {
+        header::EM_AARCH64 | header::EM_RISCV => Status::Enabled,
+        header::EM_386 | header::EM_X86_64 => Status::Disabled,
         _ => Status::Unknown,
     }
 }
 
+fn detect_pie(elf: &Elf<'_>) -> PieStatus {
+    match elf.header.e_type {
+        header::ET_DYN => {
+            let has_interp = elf
+                .program_headers
+                .iter()
+                .any(|ph| ph.p_type == program_header::PT_INTERP);
+            let has_df_1_pie = elf
+                .dynamic
+                .as_ref()
+                .is_some_and(|dyn_sec| dyn_sec.info.flags_1 & dynamic::DF_1_PIE != 0);
+            if has_interp || has_df_1_pie {
+                PieStatus::Enabled
+            } else {
+                PieStatus::Dso
+            }
+        }
+        header::ET_EXEC => PieStatus::Disabled,
+        _ => PieStatus::Unknown,
+    }
+}
+
 fn detect_base_address(elf: &Elf<'_>) -> Option<u64> {
-    if detect_pie(elf) != Status::Disabled {
+    if detect_pie(elf) != PieStatus::Disabled {
         return None;
     }
 
@@ -193,9 +289,15 @@ fn detect_base_address(elf: &Elf<'_>) -> Option<u64> {
 }
 
 fn detect_fortify(elf: &Elf<'_>) -> Status {
+    if is_static_stripped(elf) {
+        return Status::Unknown;
+    }
+
     let fortified = referenced_dyn_symbol_names(elf).any(is_fortify_symbol)
-        || (defined_symbol_names(elf).any(is_fortify_chk_symbol)
-            && defined_symbol_names(elf).any(|name| matches!(name, "__fortify_fail" | "__chk_fail")));
+        || (elf.dynamic.is_none()
+            && defined_symbol_names(elf).any(is_fortify_chk_symbol)
+            && defined_symbol_names(elf)
+                .any(|name| matches!(name, "__fortify_fail" | "__chk_fail")));
 
     if fortified {
         Status::Enabled
@@ -231,7 +333,6 @@ fn detect_stripped(elf: &Elf<'_>) -> Status {
 fn detect_rwx(elf: &Elf<'_>) -> Status {
     let has_rwx = elf.program_headers.iter().any(|ph| {
         ph.p_type == program_header::PT_LOAD
-            && ph.p_flags & program_header::PF_R != 0
             && ph.p_flags & program_header::PF_W != 0
             && ph.p_flags & program_header::PF_X != 0
     });

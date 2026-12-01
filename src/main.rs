@@ -1,10 +1,10 @@
-mod cli;
 mod checksec;
+mod cli;
 mod seccomp;
 
 use anyhow::Result;
-use cli::Syscage;
 use clap::Parser;
+use cli::Syscage;
 
 fn main() -> Result<()> {
     let cage = Syscage::parse();

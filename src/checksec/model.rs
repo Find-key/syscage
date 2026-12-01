@@ -35,6 +35,14 @@ impl Status {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PieStatus {
+    Enabled,
+    Dso,
+    Disabled,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ChecksecReport {
     pub(crate) path: PathBuf,
     pub(crate) arch: String,
@@ -43,7 +51,7 @@ pub(crate) struct ChecksecReport {
     pub(crate) ibt: Status,
     pub(crate) canary: Status,
     pub(crate) nx: Status,
-    pub(crate) pie: Status,
+    pub(crate) pie: PieStatus,
     pub(crate) fortify: Status,
     pub(crate) rpath: Status,
     pub(crate) runpath: Status,

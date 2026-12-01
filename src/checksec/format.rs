@@ -1,13 +1,13 @@
 use std::fmt::Write as _;
 
-use super::model::{ChecksecReport, RelroStatus, Status};
+use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
 
 const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const RESET: &str = "\x1b[0m";
 
-pub(crate) fn format_report(report: &ChecksecReport) -> String {
+pub(crate) fn format_report(report: &ChecksecReport, use_color: bool) -> String {
     let mut output = String::new();
 
     writeln!(&mut output, "File: {}", report.path.display()).unwrap();
@@ -16,90 +16,187 @@ pub(crate) fn format_report(report: &ChecksecReport) -> String {
         &mut output,
         "{:<14} {}",
         "RELRO:",
-        colorize_relro(&report.relro)
+        colorize_relro(&report.relro, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "SHSTK:",
-        colorize_status(&report.shstk)
+        colorize_hardening(&report.shstk, use_color)
     )
     .unwrap();
-    writeln!(&mut output, "{:<14} {}", "IBT:", colorize_status(&report.ibt)).unwrap();
+    writeln!(
+        &mut output,
+        "{:<14} {}",
+        "IBT:",
+        colorize_hardening(&report.ibt, use_color)
+    )
+    .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "Canary:",
-        colorize_status(&report.canary)
+        colorize_hardening(&report.canary, use_color)
     )
     .unwrap();
-    writeln!(&mut output, "{:<14} {}", "NX:", colorize_status(&report.nx)).unwrap();
-    writeln!(&mut output, "{:<14} {}", "PIE:", colorize_pie(report)).unwrap();
+    writeln!(
+        &mut output,
+        "{:<14} {}",
+        "NX:",
+        colorize_hardening(&report.nx, use_color)
+    )
+    .unwrap();
+    writeln!(
+        &mut output,
+        "{:<14} {}",
+        "PIE:",
+        colorize_pie(report, use_color)
+    )
+    .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "FORTIFY:",
-        colorize_status(&report.fortify)
+        colorize_hardening(&report.fortify, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "RPATH:",
-        colorize_status(&report.rpath)
+        colorize_risk(&report.rpath, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "RUNPATH:",
-        colorize_status(&report.runpath)
+        colorize_risk(&report.runpath, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "Stripped:",
-        colorize_status(&report.stripped)
+        colorize_info(&report.stripped, use_color)
     )
     .unwrap();
-    writeln!(&mut output, "{:<14} {}", "RWX:", colorize_status(&report.rwx)).unwrap();
+    writeln!(
+        &mut output,
+        "{:<14} {}",
+        "RWX:",
+        colorize_risk(&report.rwx, use_color)
+    )
+    .unwrap();
 
     output
 }
 
-fn colorize(text: String, color: &str) -> String {
-    format!("{color}{text}{RESET}")
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                write!(&mut out, "\\u{:04x}", c as u32).unwrap();
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-fn colorize_status(status: &Status) -> String {
+pub(crate) fn format_report_json(report: &ChecksecReport) -> String {
+    let pie_label = match report.pie {
+        PieStatus::Enabled => "Enabled",
+        PieStatus::Dso => "DSO",
+        PieStatus::Disabled => "Disabled",
+        PieStatus::Unknown => "Unknown",
+    };
+    let pie_base = match report.pie_base {
+        Some(addr) => json_escape(&format!("{addr:#x}")),
+        None => "null".to_string(),
+    };
+
+    format!(
+        "{{\n  \"file\": {},\n  \"arch\": {},\n  \"relro\": {},\n  \"shstk\": {},\n  \"ibt\": {},\n  \"canary\": {},\n  \"nx\": {},\n  \"pie\": {},\n  \"pie_base\": {},\n  \"fortify\": {},\n  \"rpath\": {},\n  \"runpath\": {},\n  \"stripped\": {},\n  \"rwx\": {}\n}}",
+        json_escape(&report.path.to_string_lossy()),
+        json_escape(&report.arch),
+        json_escape(report.relro.as_str()),
+        json_escape(report.shstk.as_str()),
+        json_escape(report.ibt.as_str()),
+        json_escape(report.canary.as_str()),
+        json_escape(report.nx.as_str()),
+        json_escape(pie_label),
+        pie_base,
+        json_escape(report.fortify.as_str()),
+        json_escape(report.rpath.as_str()),
+        json_escape(report.runpath.as_str()),
+        json_escape(report.stripped.as_str()),
+        json_escape(report.rwx.as_str()),
+    )
+}
+
+fn colorize(text: String, color: &str, use_color: bool) -> String {
+    if use_color {
+        format!("{color}{text}{RESET}")
+    } else {
+        text
+    }
+}
+
+fn colorize_hardening(status: &Status, use_color: bool) -> String {
     match status {
-        Status::Enabled => colorize(status.as_str().to_string(), GREEN),
-        Status::Disabled => colorize(status.as_str().to_string(), RED),
-        Status::Unknown => colorize(status.as_str().to_string(), YELLOW),
+        Status::Enabled => colorize(status.as_str().to_string(), GREEN, use_color),
+        Status::Disabled => colorize(status.as_str().to_string(), RED, use_color),
+        Status::Unknown => colorize(status.as_str().to_string(), YELLOW, use_color),
     }
 }
 
-fn colorize_relro(relro: &RelroStatus) -> String {
+fn colorize_risk(status: &Status, use_color: bool) -> String {
+    match status {
+        Status::Enabled => colorize(status.as_str().to_string(), RED, use_color),
+        Status::Disabled => colorize(status.as_str().to_string(), GREEN, use_color),
+        Status::Unknown => colorize(status.as_str().to_string(), YELLOW, use_color),
+    }
+}
+
+fn colorize_info(status: &Status, use_color: bool) -> String {
+    match status {
+        Status::Unknown => colorize(status.as_str().to_string(), YELLOW, use_color),
+        Status::Enabled | Status::Disabled => status.as_str().to_string(),
+    }
+}
+
+fn colorize_relro(relro: &RelroStatus, use_color: bool) -> String {
     match relro {
-        RelroStatus::Full => colorize(relro.as_str().to_string(), GREEN),
-        RelroStatus::None => colorize(relro.as_str().to_string(), RED),
-        RelroStatus::Partial => colorize(relro.as_str().to_string(), YELLOW),
+        RelroStatus::Full => colorize(relro.as_str().to_string(), GREEN, use_color),
+        RelroStatus::None => colorize(relro.as_str().to_string(), RED, use_color),
+        RelroStatus::Partial => colorize(relro.as_str().to_string(), YELLOW, use_color),
     }
 }
 
-fn colorize_pie(report: &ChecksecReport) -> String {
+fn colorize_pie(report: &ChecksecReport, use_color: bool) -> String {
     match report.pie {
-        Status::Disabled => {
+        PieStatus::Disabled => {
             let base = report
                 .pie_base
                 .map(|addr| format!("Disabled (base {addr:#x})"))
                 .unwrap_or_else(|| "Disabled".to_string());
-            colorize(base, RED)
+            colorize(base, RED, use_color)
         }
-        Status::Enabled => colorize("Enabled".to_string(), GREEN),
-        Status::Unknown => colorize("Unknown".to_string(), YELLOW),
+        PieStatus::Enabled => colorize("Enabled".to_string(), GREEN, use_color),
+        PieStatus::Dso => colorize("DSO".to_string(), GREEN, use_color),
+        PieStatus::Unknown => colorize("Unknown".to_string(), YELLOW, use_color),
     }
 }
 
@@ -128,8 +225,8 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{format_report, strip_ansi};
-    use crate::checksec::model::{ChecksecReport, RelroStatus, Status};
+    use super::{format_report, format_report_json, strip_ansi};
+    use crate::checksec::model::{ChecksecReport, PieStatus, RelroStatus, Status};
 
     #[test]
     fn format_report_prints_expected_fields() {
@@ -141,7 +238,7 @@ mod tests {
             ibt: Status::Enabled,
             canary: Status::Enabled,
             nx: Status::Enabled,
-            pie: Status::Enabled,
+            pie: PieStatus::Enabled,
             fortify: Status::Disabled,
             rpath: Status::Disabled,
             runpath: Status::Disabled,
@@ -150,7 +247,7 @@ mod tests {
             pie_base: Some(0x400000),
         };
 
-        let output = format_report(&report);
+        let output = format_report(&report, true);
         let plain = strip_ansi(&output);
         assert!(output.contains("\x1b[32mFull RELRO\x1b[0m"));
         assert!(plain.contains("File: /tmp/demo"));
@@ -158,6 +255,10 @@ mod tests {
         assert!(plain.contains("Full RELRO"));
         assert!(plain.contains("SHSTK:"));
         assert!(plain.contains("IBT:"));
+
+        let no_color = format_report(&report, false);
+        assert!(!no_color.contains('\x1b'));
+        assert_eq!(no_color, plain);
     }
 
     #[test]
@@ -170,7 +271,7 @@ mod tests {
             ibt: Status::Disabled,
             canary: Status::Disabled,
             nx: Status::Disabled,
-            pie: Status::Disabled,
+            pie: PieStatus::Disabled,
             fortify: Status::Disabled,
             rpath: Status::Disabled,
             runpath: Status::Disabled,
@@ -179,7 +280,55 @@ mod tests {
             pie_base: Some(0x400000),
         };
 
-        let plain = strip_ansi(&format_report(&report));
+        let plain = strip_ansi(&format_report(&report, true));
         assert!(plain.contains("PIE:           Disabled (base 0x400000)"));
+
+        let json = format_report_json(&report);
+        assert!(json.contains("\"pie\": \"Disabled\""));
+        assert!(json.contains("\"pie_base\": \"0x400000\""));
+    }
+
+    #[test]
+    fn risk_fields_use_inverted_colors_and_stripped_is_neutral() {
+        let risky = ChecksecReport {
+            path: PathBuf::from("/tmp/risky\"quoted\\path"),
+            arch: "amd64-64-little".to_string(),
+            relro: RelroStatus::Full,
+            shstk: Status::Enabled,
+            ibt: Status::Enabled,
+            canary: Status::Enabled,
+            nx: Status::Enabled,
+            pie: PieStatus::Dso,
+            fortify: Status::Enabled,
+            rpath: Status::Enabled,
+            runpath: Status::Enabled,
+            stripped: Status::Enabled,
+            rwx: Status::Enabled,
+            pie_base: None,
+        };
+        let risky_out = format_report(&risky, true);
+        assert!(risky_out.contains("PIE:           \x1b[32mDSO\x1b[0m"));
+        assert!(risky_out.contains("RPATH:         \x1b[31mEnabled\x1b[0m"));
+        assert!(risky_out.contains("RUNPATH:       \x1b[31mEnabled\x1b[0m"));
+        assert!(risky_out.contains("RWX:           \x1b[31mEnabled\x1b[0m"));
+        assert!(risky_out.contains("Stripped:      Enabled\n"));
+
+        let json = format_report_json(&risky);
+        assert!(json.contains("\"file\": \"/tmp/risky\\\"quoted\\\\path\""));
+        assert!(json.contains("\"pie\": \"DSO\""));
+        assert!(json.contains("\"pie_base\": null"));
+
+        let safe = ChecksecReport {
+            rpath: Status::Disabled,
+            runpath: Status::Disabled,
+            stripped: Status::Disabled,
+            rwx: Status::Disabled,
+            ..risky
+        };
+        let safe_out = format_report(&safe, true);
+        assert!(safe_out.contains("RPATH:         \x1b[32mDisabled\x1b[0m"));
+        assert!(safe_out.contains("RUNPATH:       \x1b[32mDisabled\x1b[0m"));
+        assert!(safe_out.contains("RWX:           \x1b[32mDisabled\x1b[0m"));
+        assert!(safe_out.contains("Stripped:      Disabled\n"));
     }
 }

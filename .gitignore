@@ -5,3 +5,5 @@ vendor/
 
 .codex
 .cargo
+plan.md
+ARCHITECTURE.md

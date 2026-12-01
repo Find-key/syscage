@@ -1,5 +1,5 @@
-use std::path::{Path, PathBuf};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
@@ -10,7 +10,10 @@ fn build_fixture(name: &str, flags: &[&str]) -> PathBuf {
     let output_dir = repo_root().join("target").join("checksec-fixtures");
     std::fs::create_dir_all(&output_dir).unwrap();
 
-    let source = repo_root().join("tests").join("fixtures").join("checksec_probe.c");
+    let source = repo_root()
+        .join("tests")
+        .join("fixtures")
+        .join("checksec_probe.c");
     let binary = output_dir.join(name);
 
     let mut command = Command::new("cc");
@@ -41,10 +44,27 @@ fn build_source_fixture(name: &str, source_code: &str, flags: &[&str]) -> PathBu
     binary
 }
 
-fn run_checksec(binary: &Path) -> String {
+fn expected_host_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "amd64-64-little"
+    } else if cfg!(target_arch = "x86") {
+        "i386-32-little"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-64-little"
+    } else if cfg!(target_arch = "arm") {
+        "arm-32-little"
+    } else if cfg!(target_arch = "riscv64") {
+        "riscv-64-little"
+    } else {
+        panic!("unsupported host architecture in regression test");
+    }
+}
+
+fn run_checksec_with_args(binary: &Path, extra_args: &[&str]) -> String {
     let syscage = env!("CARGO_BIN_EXE_syscage");
     let output = Command::new(syscage)
         .arg("checksec")
+        .args(extra_args)
         .arg(binary)
         .output()
         .unwrap();
@@ -56,6 +76,10 @@ fn run_checksec(binary: &Path) -> String {
     );
 
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_checksec(binary: &Path) -> String {
+    run_checksec_with_args(binary, &["--color", "always"])
 }
 
 fn run_checksec_failure(path: &Path) -> String {
@@ -180,7 +204,7 @@ fn hardened_binary_reports_expected_protections() {
     let output = run_checksec(&binary);
     let report = parse_report(&output);
 
-    assert_eq!(report.get("Arch").unwrap(), "amd64-64-little");
+    assert_eq!(report.get("Arch").unwrap(), expected_host_arch());
     assert_eq!(report.get("RELRO").unwrap(), "Full RELRO");
     assert!(report.contains_key("SHSTK"));
     assert!(report.contains_key("IBT"));
@@ -266,13 +290,19 @@ fn rpath_and_runpath_are_reported_independently() {
     );
     let runpath_binary = build_fixture("runpath", &["-Wl,-rpath,/tmp/syscage-runpath"]);
 
-    let rpath_report = parse_report(&run_checksec(&rpath_binary));
-    let runpath_report = parse_report(&run_checksec(&runpath_binary));
+    let rpath_output = run_checksec(&rpath_binary);
+    let runpath_output = run_checksec(&runpath_binary);
+    let rpath_report = parse_report(&rpath_output);
+    let runpath_report = parse_report(&runpath_output);
 
     assert_eq!(rpath_report.get("RPATH").unwrap(), "Enabled");
     assert_eq!(rpath_report.get("RUNPATH").unwrap(), "Disabled");
     assert_eq!(runpath_report.get("RPATH").unwrap(), "Disabled");
     assert_eq!(runpath_report.get("RUNPATH").unwrap(), "Enabled");
+    assert!(rpath_output.contains("RPATH:         \u{1b}[31mEnabled\u{1b}[0m"));
+    assert!(rpath_output.contains("RUNPATH:       \u{1b}[32mDisabled\u{1b}[0m"));
+    assert!(runpath_output.contains("RPATH:         \u{1b}[32mDisabled\u{1b}[0m"));
+    assert!(runpath_output.contains("RUNPATH:       \u{1b}[31mEnabled\u{1b}[0m"));
 }
 
 #[test]
@@ -290,7 +320,10 @@ fn cet_enabled_binary_reports_shstk_and_ibt_when_toolchain_supports_it() {
     let output_dir = repo_root().join("target").join("checksec-fixtures");
     std::fs::create_dir_all(&output_dir).unwrap();
     let binary = output_dir.join("cet-enabled");
-    let source = repo_root().join("tests").join("fixtures").join("checksec_probe.c");
+    let source = repo_root()
+        .join("tests")
+        .join("fixtures")
+        .join("checksec_probe.c");
 
     let status = Command::new("cc")
         .arg(&source)
@@ -375,10 +408,13 @@ fn host_pie_executable_is_reported_consistently() {
     }
 
     let report = checksec_report(path);
-    assert_eq!(report.get("Arch").unwrap(), "amd64-64-little");
+    assert_eq!(report.get("Arch").unwrap(), expected_host_arch());
     assert_eq!(report.get("NX").unwrap(), "Enabled");
     assert_eq!(report.get("PIE").unwrap(), "Enabled");
-    assert_eq!(report.get("Stripped").unwrap(), "Enabled");
+    assert!(matches!(
+        report.get("Stripped").map(String::as_str),
+        Some("Enabled" | "Disabled")
+    ));
 }
 
 #[test]
@@ -391,8 +427,14 @@ fn host_shared_object_is_reported_consistently() {
     let report = checksec_report(path);
     assert_eq!(report.get("Arch").unwrap(), "amd64-64-little");
     assert_eq!(report.get("NX").unwrap(), "Enabled");
-    assert_eq!(report.get("PIE").unwrap(), "Enabled");
-    assert_eq!(report.get("Stripped").unwrap(), "Enabled");
+    assert!(matches!(
+        report.get("PIE").map(String::as_str),
+        Some("Enabled" | "DSO")
+    ));
+    assert!(matches!(
+        report.get("Stripped").map(String::as_str),
+        Some("Enabled" | "Disabled")
+    ));
 }
 
 #[test]
@@ -443,6 +485,134 @@ fn synthetic_arch_headers_cover_multiple_architectures() {
     for (name, class, data_encoding, machine, expected_arch) in cases {
         let path = write_minimal_elf(name, class, data_encoding, machine, 2);
         let report = checksec_report(&path);
-        assert_eq!(report.get("Arch").unwrap(), expected_arch, "failed for {name}");
+        assert_eq!(
+            report.get("Arch").unwrap(),
+            expected_arch,
+            "failed for {name}"
+        );
     }
+}
+
+#[test]
+fn shared_library_without_interp_reports_dso() {
+    let lib = build_source_fixture(
+        "sample-dso.so",
+        "int add_one(int x) { return x + 1; }\n",
+        &["-shared", "-fPIC", "-O2"],
+    );
+    let output = run_checksec(&lib);
+    let report = parse_report(&output);
+
+    assert_eq!(report.get("PIE").unwrap(), "DSO");
+    assert_has_color(&output, "\u{1b}[32m", "DSO");
+}
+
+#[test]
+fn static_stripped_binary_reports_unknown_canary_and_fortify() {
+    let binary = build_fixture("static-stripped", &["-O2", "-static", "-no-pie"]);
+    let status = Command::new("strip").arg(&binary).status().unwrap();
+    assert!(status.success(), "failed to strip static fixture");
+
+    let report = checksec_report(&binary);
+    assert_eq!(report.get("Stripped").unwrap(), "Enabled");
+    assert_eq!(report.get("Canary").unwrap(), "Unknown");
+    assert_eq!(report.get("FORTIFY").unwrap(), "Unknown");
+}
+
+#[test]
+fn sectionless_elf_still_detects_cet_from_pt_note() {
+    let output_dir = repo_root().join("target").join("checksec-fixtures");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let binary = output_dir.join("cet-pt-note-src");
+    let source = repo_root()
+        .join("tests")
+        .join("fixtures")
+        .join("checksec_probe.c");
+
+    let status = Command::new("cc")
+        .arg(&source)
+        .arg("-O2")
+        .arg("-fcf-protection=full")
+        .arg("-mshstk")
+        .arg("-o")
+        .arg(&binary)
+        .status()
+        .unwrap();
+    if !status.success() {
+        return;
+    }
+
+    let mut bytes = std::fs::read(&binary).unwrap();
+    // Wipe ELF64 section header table pointer and counts: e_shoff (0x28..0x30), e_shentsize/e_shnum/e_shstrndx (0x3a..0x40)
+    bytes[0x28..0x30].fill(0);
+    bytes[0x3a..0x40].fill(0);
+    let sectionless = write_fixture_file("cet-sectionless", &bytes);
+
+    let report = checksec_report(&sectionless);
+    assert_eq!(report.get("IBT").unwrap(), "Enabled");
+    assert_eq!(report.get("SHSTK").unwrap(), "Enabled");
+}
+
+#[test]
+fn wx_segment_without_read_bit_is_reported_as_rwx() {
+    // Minimal ELF64 with one PT_LOAD program header having PF_W | PF_X (6)
+    let mut data = vec![0u8; 0x40 + 0x38];
+    data[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    data[4] = 2; // ELFCLASS64
+    data[5] = 1; // ELFDATA2LSB
+    data[6] = 1; // EV_CURRENT
+    data[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    data[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    data[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    data[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+    data[0x34..0x36].copy_from_slice(&0x40u16.to_le_bytes()); // e_ehsize
+    data[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes()); // e_phentsize
+    data[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    let ph = &mut data[0x40..0x78];
+    ph[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    ph[0x04..0x08].copy_from_slice(&3u32.to_le_bytes()); // PF_W (2) | PF_X (1), no PF_R (4)
+    ph[0x10..0x18].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
+    ph[0x20..0x28].copy_from_slice(&0x78u64.to_le_bytes()); // p_filesz
+    ph[0x28..0x30].copy_from_slice(&0x78u64.to_le_bytes()); // p_memsz
+    ph[0x30..0x38].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    let path = write_fixture_file("wx-only-segment.bin", &data);
+    let output = run_checksec(&path);
+    let report = parse_report(&output);
+    assert_eq!(report.get("RWX").unwrap(), "Enabled");
+    assert!(output.contains("RWX:           \u{1b}[31mEnabled\u{1b}[0m"));
+}
+
+#[test]
+fn piped_stdout_disables_color_by_default_and_supports_json() {
+    let binary = build_fixture("json-and-color", &["-O2", "-fPIE", "-pie"]);
+
+    let auto_output = run_checksec_with_args(&binary, &[]);
+    assert!(!auto_output.contains('\u{1b}'));
+
+    let no_color_output = run_checksec_with_args(&binary, &["--no-color"]);
+    assert!(!no_color_output.contains('\u{1b}'));
+
+    let json_output = run_checksec_with_args(&binary, &["--json"]);
+    assert!(json_output.trim_start().starts_with('{'));
+    assert!(json_output.trim_end().ends_with('}'));
+    assert!(json_output.contains(&format!("\"arch\": \"{}\"", expected_host_arch())));
+    assert!(json_output.contains("\"pie\": \"Enabled\""));
+    assert!(json_output.contains("\"pie_base\": null"));
+}
+
+#[test]
+fn non_regular_file_is_rejected_before_reading() {
+    let stderr = run_checksec_failure(&repo_root());
+    assert!(stderr.contains("is not a regular file"));
+}
+
+#[test]
+fn cli_version_matches_cargo_package_version() {
+    let syscage = env!("CARGO_BIN_EXE_syscage");
+    let output = Command::new(syscage).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
 }

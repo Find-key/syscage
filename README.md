@@ -4,8 +4,8 @@
 
 拿到一个 Linux 可执行文件或 CTF 附件时，用两条命令即可快速看清它的**安全加固状态**和**运行期 seccomp 沙箱规则**：
 
-- **`syscage checksec`** — 一眼体检 ELF 文件的 12 项安全属性，用颜色直观标出安全项与风险项。
-- **`syscage checkbox`** — 运行目标程序，自动捕获它（以及其子进程、子线程）加载的 seccomp 规则，反汇编为人类可读的条件与动作，并标明规则是否真正生效。
+- **`syscage checksec`** — 一眼体检单个或多个 ELF 文件（支持 `-r` 目录递归扫描）的 14 项安全属性，用颜色直观标出安全项与风险项，支持 `--json` 输出。
+- **`syscage checkbox`** — 运行目标程序，自动捕获它（以及其子进程、子线程）加载的 seccomp 规则与严格模式，带语义高亮反汇编为人类可读的条件与动作，并标明规则是否真正生效；支持 `--timeout` 超时保护、`--json` 与 `--keep-running`。
 
 ---
 
@@ -41,13 +41,14 @@ cargo install --path .
 # 查看帮助
 syscage --help
 
-# 检查 ELF 文件的安全加固项（支持 --json / --no-color / --color <auto|always|never>）
-syscage checksec <elf>
-syscage checksec --json <elf>
+# 检查 ELF 文件的安全加固项（支持多文件、-r 目录递归、--json / --no-color / --color <auto|always|never>）
+syscage checksec <elf...>
+syscage checksec -r --json ./bin_dir
 
-# 捕获并解析目标程序的 seccomp 规则（默认在首个规则生效后终止目标，可用 --keep-running 持续跟踪至退出）
+# 捕获并解析目标程序的 seccomp 规则（默认首个规则生效后终止，支持 --keep-running / --timeout / --json / --color）
 syscage checkbox <binary> [-- <args...>]
-syscage checkbox --keep-running <binary> [-- <args...>]
+syscage checkbox --keep-running --timeout 5 <binary> [-- <args...>]
+syscage checkbox --json <binary> [-- <args...>]
 ```
 
 ---
@@ -63,6 +64,8 @@ Arch:          amd64-64-little
 RELRO:         Full RELRO
 SHSTK:         Enabled
 IBT:           Enabled
+PAC:           Unknown
+BTI:           Unknown
 Canary:        Enabled
 NX:            Enabled
 PIE:           Enabled
@@ -87,9 +90,10 @@ RWX:           Disabled
 | `Arch` | 目标架构、位宽与字节序（如 `amd64-64-little`） |
 | `RELRO` | 重定位表只读保护（`Full RELRO` / `Partial RELRO` / `No RELRO`） |
 | `SHSTK` / `IBT` | Intel CET 硬件级控制流保护（影子栈与间接分支追踪，仅 x86/x86_64 适用） |
-| `Canary` | 栈溢出金丝雀保护 |
+| `PAC` / `BTI` | ARMv8.3+ 指针认证与分支目标识别保护（仅 AArch64 适用） |
+| `Canary` | 栈溢出金丝雀保护（静态无符号二进制显示 `Unknown`） |
 | `NX` | 栈不可执行保护（防止栈上直接执行 Shellcode） |
-| `PIE` | 地址空间随机化支持；未开启时会同时显示固定加载基址（如 `Disabled (base 0x400000)`） |
+| `PIE` | 地址空间随机化支持；普通共享库显示 `DSO`，未开启时显示固定加载基址（如 `Disabled (base 0x400000)`） |
 | `FORTIFY` | 常见内存/字符串操作函数的编译期边界加固 |
 | `RPATH` / `RUNPATH` | 硬编码动态库搜索路径（开启时可能存在库劫持风险） |
 | `Stripped` | 是否剥离符号表（用于辅助判断逆向难度） |
@@ -117,14 +121,15 @@ Source: seccomp(SECCOMP_SET_MODE_FILTER, flags=0x5 [TSYNC, LOG])
  0002: 0x06 0x00 0x00 0x7fff0000  return ALLOW
  0003: 0x06 0x00 0x00 0x00000000  return KILL
 Status: loaded
-Child exit with 0
+Stopping tracee after filter installation
 ```
 
 #### 输出说明
 
+- **颜色高亮**：在终端中自动按语义着色（标题青色、`ALLOW`/`loaded` 绿色、`KILL`/`failed` 红色、`ERRNO`/`TRAP`/`strict` 黄色）；重定向到管道或设置非空 `NO_COLOR` 时自动关闭，可用 `--color always` / `--no-color` 手动控制。
 - **`PID`**：如果是由子进程或工作线程安装的过滤器，会额外标出对应的进程/线程 ID。
-- **`Source`**：安装方式（`prctl(PR_SET_SECCOMP)` 或 `seccomp(SECCOMP_SET_MODE_FILTER)`）及附带的 flags（如 `TSYNC`、`LOG` 等）。
-- **规则表**：展示每条过滤指令的原始字段，并在 `COMMENT` 列翻译为直观的条件跳转（如系统调用名、架构校验、参数位掩码）与返回动作（如 `ALLOW`、`KILL`、`KILL_PROCESS`、`ERRNO(...)`、`TRAP(...)`）。
+- **`Source`**：安装方式（`prctl(PR_SET_SECCOMP)`、`seccomp(SECCOMP_SET_MODE_FILTER)` 及 `SECCOMP_MODE_STRICT` 严格模式）与附带的 flags（如 `TSYNC`、`LOG` 等）。
+- **规则表**：展示每条过滤指令的原始字段，并在 `COMMENT` 列翻译为直观的条件跳转（如系统调用名、架构校验、参数位掩码）与返回动作（如 `ALLOW`、`KILL`、`KILL_PROCESS`、`ERRNO(1) [EPERM]`、`TRAP(...)`）。
 - **`Status`**：反映内核真实加载结果：
   - `loaded`：过滤器已成功生效（若启用了通知监听器，还会显示 `listener fd`）。
   - `failed (<ERRNO>, errno=...)`：目标程序尝试安装规则但被内核拒绝，规则实际**未生效**。

@@ -16,12 +16,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test
@@ -36,11 +46,24 @@ jobs:
           mkdir -p dist
           cp target/release/syscage dist/syscage
           tar -C dist -czf "dist/syscage-${TAG_NAME}-linux-x86_64.tar.gz" syscage
-          sha256sum "dist/syscage-${TAG_NAME}-linux-x86_64.tar.gz" > "dist/syscage-${TAG_NAME}-linux-x86_64.tar.gz.sha256"
+          (cd dist && sha256sum "syscage-${TAG_NAME}-linux-x86_64.tar.gz" > "syscage-${TAG_NAME}-linux-x86_64.tar.gz.sha256")
+
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG_NAME}^" 2>/dev/null || true)"
+          {
+            echo "## Changes in ${TAG_NAME}"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              git log "${PREV_TAG}..${TAG_NAME}" --no-merges --pretty=format:"- %s (%h)"
+            else
+              git log "${TAG_NAME}" --no-merges --pretty=format:"- %s (%h)"
+            fi
+            echo ""
+          } > dist/release-notes.md
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/release-notes.md
           generate_release_notes: true
           files: |
             dist/syscage-*.tar.gz

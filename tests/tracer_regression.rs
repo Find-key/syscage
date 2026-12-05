@@ -56,6 +56,24 @@ fn run_syscage(binary: &Path, extra_args: &[&str]) -> String {
     run_syscage_with_flags(binary, &[], extra_args)
 }
 
+fn run_syscage_failure(binary: &Path, flags: &[&str]) -> String {
+    let syscage = env!("CARGO_BIN_EXE_syscage");
+    let output = Command::new(syscage)
+        .arg("checkbox")
+        .args(flags)
+        .arg(binary)
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "syscage unexpectedly succeeded:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn ptrace_is_permitted() -> bool {
     use nix::sys::ptrace;
     use nix::sys::wait::{waitpid, WaitStatus};
@@ -136,7 +154,7 @@ fn jset_and_errno_are_decoded() {
     let output = run_syscage(&fixture, &[]);
 
     assert!(output.contains("if ((A & 0x40000000) == 0) goto 0003"));
-    assert!(output.contains("return ERRNO(1)"));
+    assert!(output.contains("return ERRNO(1) [EPERM]"));
     assert!(output.contains("Status: loaded"));
 }
 
@@ -212,4 +230,122 @@ fn checkbox_stops_after_filter_by_default_and_supports_keep_running() {
     assert!(keep_running_output.contains("Status: loaded"));
     assert!(!keep_running_output.contains("Stopping tracee after filter installation"));
     assert!(keep_running_output.contains("installed via prctl"));
+}
+
+#[test]
+fn multi_filter_program_captures_all_filters_with_keep_running() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_multi_filter");
+
+    let default_output = run_syscage(&fixture, &[]);
+    assert_eq!(
+        default_output
+            .matches("=== Seccomp filter detected ===")
+            .count(),
+        1
+    );
+    assert!(default_output.contains("flags=0x2 [LOG]"));
+
+    let full_output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+    assert_eq!(
+        full_output
+            .matches("=== Seccomp filter detected ===")
+            .count(),
+        2
+    );
+    assert!(full_output.contains("flags=0x2 [LOG]"));
+    assert!(full_output.contains("prctl(PR_SET_SECCOMP)"));
+    assert!(full_output.contains("return ERRNO(1) [EPERM]"));
+    assert!(full_output.contains("both filters installed"));
+}
+
+#[test]
+fn seccomp_syscall_strict_mode_is_detected() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_syscall_strict");
+    let output = run_syscage(&fixture, &[]);
+
+    assert!(output.contains("seccomp(SECCOMP_SET_MODE_STRICT, flags=0)"));
+    assert!(output.contains("Mode: strict"));
+    assert!(output.contains("Status: loaded"));
+}
+
+#[test]
+fn complex_bpf_program_is_disassembled_accurately() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_complex_bpf");
+    let output = run_syscage(&fixture, &[]);
+
+    assert!(output.contains("A = args[0]_low"));
+    assert!(output.contains("M[0] = A"));
+    assert!(output.contains("A = A & 0xff"));
+    assert!(output.contains("if (A > 0xff) goto 0007"));
+    assert!(output.contains("return ALLOW"));
+    assert!(output.contains("return ERRNO(13) [EACCES]"));
+    assert!(output.contains("Status: loaded"));
+}
+
+#[test]
+fn checkbox_color_controls_ansi_output() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_prctl_allow");
+
+    // Piped stdout defaults to plain text without ANSI escapes.
+    let piped = run_syscage(&fixture, &[]);
+    assert!(!piped.contains('\u{1b}'));
+
+    let colored = run_syscage_with_flags(&fixture, &["--color", "always"], &[]);
+    assert!(colored.contains("\u{1b}[1;36m=== Seccomp filter detected ===\u{1b}[0m"));
+    assert!(colored.contains("\u{1b}[31mreturn KILL_PROCESS\u{1b}[0m"));
+    assert!(colored.contains("\u{1b}[32mreturn ALLOW\u{1b}[0m"));
+    assert!(colored.contains("Status: \u{1b}[32mloaded\u{1b}[0m"));
+
+    let no_color = run_syscage_with_flags(&fixture, &["--no-color"], &[]);
+    assert!(!no_color.contains('\u{1b}'));
+}
+
+#[test]
+fn checkbox_json_outputs_structured_events_without_tracee_stdout_noise() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_prctl_allow");
+    let output = run_syscage_with_flags(&fixture, &["--json", "--keep-running"], &[]);
+
+    assert!(output.trim_start().starts_with('{'));
+    assert!(output.trim_end().ends_with('}'));
+    assert!(!output.contains("installed via prctl"));
+    assert!(output.contains("\"stopped_after_filter\": false"));
+    assert!(output.contains("\"source\": \"prctl(PR_SET_SECCOMP)\""));
+    assert!(output.contains("\"mode\": \"filter\""));
+    assert!(output.contains("\"status\": \"loaded\""));
+    assert!(output.contains("\"comment\": \"return ALLOW\""));
+}
+
+#[test]
+fn checkbox_timeout_aborts_hanging_tracee() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_sleep_hang");
+    let stderr = run_syscage_failure(&fixture, &["--timeout", "1"]);
+    assert!(stderr.contains("tracing timed out after 1s"));
+}
+
+#[test]
+fn checkbox_missing_binary_reports_errno() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let missing = repo_root().join("target").join("definitely-missing-binary");
+    let stderr = run_syscage_failure(&missing, &[]);
+    assert!(stderr.contains("execvp failed (errno=2)"));
 }

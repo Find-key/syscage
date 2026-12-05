@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use syscage::strip_ansi;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -159,26 +160,6 @@ fn parse_report(output: &str) -> HashMap<String, String> {
 
 fn checksec_report(path: &Path) -> HashMap<String, String> {
     parse_report(&run_checksec(path))
-}
-
-fn strip_ansi(text: &str) -> String {
-    let mut result = String::new();
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && matches!(chars.peek(), Some('[')) {
-            chars.next();
-            for next in chars.by_ref() {
-                if next == 'm' {
-                    break;
-                }
-            }
-            continue;
-        }
-        result.push(ch);
-    }
-
-    result
 }
 
 fn assert_has_color(output: &str, color: &str, text: &str) {
@@ -615,4 +596,108 @@ fn cli_version_matches_cargo_package_version() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn checksec_supports_multi_file_and_recursive_directory_scan() {
+    let scan_root = repo_root()
+        .join("target")
+        .join("checksec-fixtures")
+        .join(format!("batch-scan-{}", std::process::id()));
+    let nested = scan_root.join("nested");
+    let _ = std::fs::remove_dir_all(&scan_root);
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let bin_a = build_fixture("batch-a", &["-O2", "-fPIE", "-pie"]);
+    let bin_b = build_fixture("batch-b", &["-O0", "-no-pie"]);
+    let target_a = scan_root.join("bin_a");
+    let target_b = nested.join("bin_b");
+    std::fs::copy(&bin_a, &target_a).unwrap();
+    std::fs::copy(&bin_b, &target_b).unwrap();
+    std::fs::write(scan_root.join("readme.txt"), b"not an elf file").unwrap();
+
+    let syscage = env!("CARGO_BIN_EXE_syscage");
+    let multi_json = Command::new(syscage)
+        .args(["checksec", "--json"])
+        .arg(&target_a)
+        .arg(&target_b)
+        .output()
+        .unwrap();
+    assert!(multi_json.status.success());
+    let multi_stdout = String::from_utf8_lossy(&multi_json.stdout);
+    assert!(multi_stdout.trim_start().starts_with('['));
+    assert!(multi_stdout.trim_end().ends_with(']'));
+    assert!(multi_stdout.contains("bin_a"));
+    assert!(multi_stdout.contains("bin_b"));
+
+    let recursive_json = Command::new(syscage)
+        .args(["checksec", "-r", "--json"])
+        .arg(&scan_root)
+        .output()
+        .unwrap();
+    assert!(recursive_json.status.success());
+    let rec_stdout = String::from_utf8_lossy(&recursive_json.stdout);
+    assert!(rec_stdout.trim_start().starts_with('['));
+    assert!(rec_stdout.contains("bin_a"));
+    assert!(rec_stdout.contains("bin_b"));
+    assert!(!rec_stdout.contains("readme.txt"));
+
+    let _ = std::fs::remove_dir_all(&scan_root);
+}
+
+#[test]
+fn aarch64_pac_and_bti_are_detected_from_gnu_property_note() {
+    // Minimal ELF64 AArch64 with a single PT_NOTE containing NT_GNU_PROPERTY_TYPE_0
+    // and GNU_PROPERTY_AARCH64_FEATURE_1_AND = BTI (1) | PAC (2) = 3.
+    let mut note_bytes = Vec::new();
+    note_bytes.extend_from_slice(&4u32.to_le_bytes()); // n_namesz ("GNU\0")
+    note_bytes.extend_from_slice(&16u32.to_le_bytes()); // n_descsz (property header + u32 + 4B pad)
+    note_bytes.extend_from_slice(&5u32.to_le_bytes()); // NT_GNU_PROPERTY_TYPE_0
+    note_bytes.extend_from_slice(b"GNU\0");
+    note_bytes.extend_from_slice(&0xc000_0000u32.to_le_bytes()); // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+    note_bytes.extend_from_slice(&4u32.to_le_bytes()); // pr_datasz
+    note_bytes.extend_from_slice(&3u32.to_le_bytes()); // BTI | PAC
+    note_bytes.extend_from_slice(&0u32.to_le_bytes()); // 8-byte alignment padding
+
+    let note_offset = 0x40 + 0x38;
+    let mut data = vec![0u8; note_offset];
+    data[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    data[4] = 2; // ELFCLASS64
+    data[5] = 1; // ELFDATA2LSB
+    data[6] = 1; // EV_CURRENT
+    data[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    data[0x12..0x14].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    data[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    data[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+    data[0x34..0x36].copy_from_slice(&0x40u16.to_le_bytes()); // e_ehsize
+    data[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes()); // e_phentsize
+    data[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    let ph = &mut data[0x40..0x78];
+    ph[0x00..0x04].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+    ph[0x04..0x08].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+    ph[0x08..0x10].copy_from_slice(&(note_offset as u64).to_le_bytes()); // p_offset
+    ph[0x20..0x28].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes()); // p_filesz
+    ph[0x28..0x30].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes()); // p_memsz
+    ph[0x30..0x38].copy_from_slice(&8u64.to_le_bytes()); // p_align
+
+    data.extend_from_slice(&note_bytes);
+    let path = write_fixture_file("aarch64-pac-bti.bin", &data);
+    let report = checksec_report(&path);
+
+    assert_eq!(report.get("Arch").unwrap(), "aarch64-64-little");
+    assert_eq!(report.get("PAC").unwrap(), "Enabled");
+    assert_eq!(report.get("BTI").unwrap(), "Enabled");
+    assert_eq!(report.get("SHSTK").unwrap(), "Unknown");
+    assert_eq!(report.get("IBT").unwrap(), "Unknown");
+}
+
+#[test]
+fn conflicting_color_flags_are_rejected() {
+    let syscage = env!("CARGO_BIN_EXE_syscage");
+    let output = Command::new(syscage)
+        .args(["checksec", "--color", "always", "--no-color", "/bin/ls"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }

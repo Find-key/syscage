@@ -49,6 +49,8 @@ pub(crate) struct ChecksecReport {
     pub(crate) relro: RelroStatus,
     pub(crate) shstk: Status,
     pub(crate) ibt: Status,
+    pub(crate) pac: Status,
+    pub(crate) bti: Status,
     pub(crate) canary: Status,
     pub(crate) nx: Status,
     pub(crate) pie: PieStatus,

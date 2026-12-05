@@ -5,18 +5,36 @@ use goblin::elf::note;
 use goblin::elf::program_header;
 use goblin::elf::Elf;
 use goblin::Object;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
 use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
 
 const MAX_ELF_FILE_SIZE: u64 = 512 * 1024 * 1024;
+const GNU_PROPERTY_AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
+const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
+
+pub(crate) fn has_elf_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+}
 
 pub(crate) fn analyze(path: impl AsRef<Path>) -> Result<ChecksecReport> {
     let path = path.as_ref().to_path_buf();
-    let metadata =
-        fs::metadata(&path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    let file = File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
     if !metadata.is_file() {
         bail!("{} is not a regular file", path.display());
     }
@@ -29,7 +47,6 @@ pub(crate) fn analyze(path: impl AsRef<Path>) -> Result<ChecksecReport> {
         );
     }
 
-    let file = File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut data = Vec::with_capacity(metadata.len().min(MAX_ELF_FILE_SIZE) as usize);
     file.take(MAX_ELF_FILE_SIZE + 1)
         .read_to_end(&mut data)
@@ -49,6 +66,7 @@ pub(crate) fn analyze(path: impl AsRef<Path>) -> Result<ChecksecReport> {
         _ => bail!("{} is not an ELF file", path.display()),
     };
     let (shstk, ibt) = detect_x86_cet(&elf, &data);
+    let (pac, bti) = detect_aarch64_pac_bti(&elf, &data);
 
     Ok(ChecksecReport {
         path,
@@ -56,6 +74,8 @@ pub(crate) fn analyze(path: impl AsRef<Path>) -> Result<ChecksecReport> {
         relro: detect_relro(&elf),
         shstk,
         ibt,
+        pac,
+        bti,
         canary: detect_canary(&elf),
         nx: detect_nx(&elf),
         pie: detect_pie(&elf),
@@ -129,14 +149,13 @@ fn detect_canary(elf: &Elf<'_>) -> Status {
     }
 }
 
-fn collect_x86_cet_features<'a>(
+fn collect_gnu_property_and_feature<'a>(
     notes: impl Iterator<Item = goblin::error::Result<note::Note<'a>>>,
+    target_property: u32,
     little_endian: bool,
     alignment: usize,
     features: &mut Option<u32>,
 ) {
-    const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
-
     for note_result in notes {
         let Ok(note) = note_result else {
             continue;
@@ -161,7 +180,7 @@ fn collect_x86_cet_features<'a>(
                 break;
             }
 
-            if property_type == GNU_PROPERTY_X86_FEATURE_1_AND && data_size >= 4 {
+            if property_type == target_property && data_size >= 4 {
                 let value = read_u32(&note.desc[offset..offset + 4], little_endian);
                 *features = Some(match *features {
                     Some(current) => current & value,
@@ -181,6 +200,34 @@ fn collect_x86_cet_features<'a>(
     }
 }
 
+fn read_gnu_property_and_feature(elf: &Elf<'_>, data: &[u8], target_property: u32) -> u32 {
+    let mut features = None;
+    let alignment = if elf.is_64 { 8 } else { 4 };
+
+    if let Some(notes) = elf.iter_note_headers(data) {
+        collect_gnu_property_and_feature(
+            notes,
+            target_property,
+            elf.little_endian,
+            alignment,
+            &mut features,
+        );
+    }
+    if features.is_none() {
+        if let Some(notes) = elf.iter_note_sections(data, Some(".note.gnu.property")) {
+            collect_gnu_property_and_feature(
+                notes,
+                target_property,
+                elf.little_endian,
+                alignment,
+                &mut features,
+            );
+        }
+    }
+
+    features.unwrap_or(0)
+}
+
 fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     if elf.header.e_machine != header::EM_X86_64 && elf.header.e_machine != header::EM_386 {
         return (Status::Unknown, Status::Unknown);
@@ -189,19 +236,7 @@ fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     const GNU_PROPERTY_X86_FEATURE_1_IBT: u32 = 1 << 0;
     const GNU_PROPERTY_X86_FEATURE_1_SHSTK: u32 = 1 << 1;
 
-    let mut features = None;
-    let alignment = if elf.is_64 { 8 } else { 4 };
-
-    if let Some(notes) = elf.iter_note_headers(data) {
-        collect_x86_cet_features(notes, elf.little_endian, alignment, &mut features);
-    }
-    if features.is_none() {
-        if let Some(notes) = elf.iter_note_sections(data, Some(".note.gnu.property")) {
-            collect_x86_cet_features(notes, elf.little_endian, alignment, &mut features);
-        }
-    }
-
-    let feature_bits = features.unwrap_or(0);
+    let feature_bits = read_gnu_property_and_feature(elf, data, GNU_PROPERTY_X86_FEATURE_1_AND);
     let ibt = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_IBT != 0 {
         Status::Enabled
     } else {
@@ -214,6 +249,29 @@ fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     };
 
     (shstk, ibt)
+}
+
+fn detect_aarch64_pac_bti(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
+    if elf.header.e_machine != header::EM_AARCH64 {
+        return (Status::Unknown, Status::Unknown);
+    }
+
+    const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 1 << 0;
+    const GNU_PROPERTY_AARCH64_FEATURE_1_PAC: u32 = 1 << 1;
+
+    let feature_bits = read_gnu_property_and_feature(elf, data, GNU_PROPERTY_AARCH64_FEATURE_1_AND);
+    let bti = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0 {
+        Status::Enabled
+    } else {
+        Status::Disabled
+    };
+    let pac = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_PAC != 0 {
+        Status::Enabled
+    } else {
+        Status::Disabled
+    };
+
+    (pac, bti)
 }
 
 fn read_u32(bytes: &[u8], little_endian: bool) -> u32 {

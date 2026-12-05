@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use crate::json_escape;
+
 use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
 
 const RED: &str = "\x1b[31m";
@@ -31,6 +33,20 @@ pub(crate) fn format_report(report: &ChecksecReport, use_color: bool) -> String 
         "{:<14} {}",
         "IBT:",
         colorize_hardening(&report.ibt, use_color)
+    )
+    .unwrap();
+    writeln!(
+        &mut output,
+        "{:<14} {}",
+        "PAC:",
+        colorize_hardening(&report.pac, use_color)
+    )
+    .unwrap();
+    writeln!(
+        &mut output,
+        "{:<14} {}",
+        "BTI:",
+        colorize_hardening(&report.bti, use_color)
     )
     .unwrap();
     writeln!(
@@ -93,28 +109,6 @@ pub(crate) fn format_report(report: &ChecksecReport, use_color: bool) -> String 
     output
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                write!(&mut out, "\\u{:04x}", c as u32).unwrap();
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 pub(crate) fn format_report_json(report: &ChecksecReport) -> String {
     let pie_label = match report.pie {
         PieStatus::Enabled => "Enabled",
@@ -128,12 +122,14 @@ pub(crate) fn format_report_json(report: &ChecksecReport) -> String {
     };
 
     format!(
-        "{{\n  \"file\": {},\n  \"arch\": {},\n  \"relro\": {},\n  \"shstk\": {},\n  \"ibt\": {},\n  \"canary\": {},\n  \"nx\": {},\n  \"pie\": {},\n  \"pie_base\": {},\n  \"fortify\": {},\n  \"rpath\": {},\n  \"runpath\": {},\n  \"stripped\": {},\n  \"rwx\": {}\n}}",
+        "{{\n  \"file\": {},\n  \"arch\": {},\n  \"relro\": {},\n  \"shstk\": {},\n  \"ibt\": {},\n  \"pac\": {},\n  \"bti\": {},\n  \"canary\": {},\n  \"nx\": {},\n  \"pie\": {},\n  \"pie_base\": {},\n  \"fortify\": {},\n  \"rpath\": {},\n  \"runpath\": {},\n  \"stripped\": {},\n  \"rwx\": {}\n}}",
         json_escape(&report.path.to_string_lossy()),
         json_escape(&report.arch),
         json_escape(report.relro.as_str()),
         json_escape(report.shstk.as_str()),
         json_escape(report.ibt.as_str()),
+        json_escape(report.pac.as_str()),
+        json_escape(report.bti.as_str()),
         json_escape(report.canary.as_str()),
         json_escape(report.nx.as_str()),
         json_escape(pie_label),
@@ -144,6 +140,23 @@ pub(crate) fn format_report_json(report: &ChecksecReport) -> String {
         json_escape(report.stripped.as_str()),
         json_escape(report.rwx.as_str()),
     )
+}
+
+pub(crate) fn format_reports_json(reports: &[ChecksecReport]) -> String {
+    if reports.is_empty() {
+        return "[]".to_string();
+    }
+    let items: Vec<String> = reports
+        .iter()
+        .map(|report| {
+            format_report_json(report)
+                .lines()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    format!("[\n{}\n]", items.join(",\n"))
 }
 
 fn colorize(text: String, color: &str, use_color: bool) -> String {
@@ -201,32 +214,12 @@ fn colorize_pie(report: &ChecksecReport, use_color: bool) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn strip_ansi(text: &str) -> String {
-    let mut result = String::new();
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && matches!(chars.peek(), Some('[')) {
-            chars.next();
-            for next in chars.by_ref() {
-                if next == 'm' {
-                    break;
-                }
-            }
-            continue;
-        }
-        result.push(ch);
-    }
-
-    result
-}
-
-#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{format_report, format_report_json, strip_ansi};
+    use super::{format_report, format_report_json};
     use crate::checksec::model::{ChecksecReport, PieStatus, RelroStatus, Status};
+    use crate::strip_ansi;
 
     #[test]
     fn format_report_prints_expected_fields() {
@@ -236,6 +229,8 @@ mod tests {
             relro: RelroStatus::Full,
             shstk: Status::Enabled,
             ibt: Status::Enabled,
+            pac: Status::Unknown,
+            bti: Status::Unknown,
             canary: Status::Enabled,
             nx: Status::Enabled,
             pie: PieStatus::Enabled,
@@ -255,6 +250,8 @@ mod tests {
         assert!(plain.contains("Full RELRO"));
         assert!(plain.contains("SHSTK:"));
         assert!(plain.contains("IBT:"));
+        assert!(plain.contains("PAC:"));
+        assert!(plain.contains("BTI:"));
 
         let no_color = format_report(&report, false);
         assert!(!no_color.contains('\x1b'));
@@ -269,6 +266,8 @@ mod tests {
             relro: RelroStatus::None,
             shstk: Status::Disabled,
             ibt: Status::Disabled,
+            pac: Status::Unknown,
+            bti: Status::Unknown,
             canary: Status::Disabled,
             nx: Status::Disabled,
             pie: PieStatus::Disabled,
@@ -296,6 +295,8 @@ mod tests {
             relro: RelroStatus::Full,
             shstk: Status::Enabled,
             ibt: Status::Enabled,
+            pac: Status::Enabled,
+            bti: Status::Enabled,
             canary: Status::Enabled,
             nx: Status::Enabled,
             pie: PieStatus::Dso,

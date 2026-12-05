@@ -1,3 +1,4 @@
+use nix::errno::Errno;
 use std::fmt::Write as _;
 
 use super::bpf::{
@@ -8,6 +9,18 @@ use super::bpf::{
     BPF_RET_K, BPF_RSH, BPF_SRC_MASK, BPF_ST, BPF_STX, BPF_SUB, BPF_X, BPF_XOR, I386, MIPS, MIPS64,
     MIPSEL, MIPSEL64, PPC64, PPC64LE, RISCV32, RISCV64, S390X, X86_64,
 };
+
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const RESET: &str = "\x1b[0m";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedRule {
+    pub(crate) line: usize,
+    pub(crate) rule: SockFilter,
+    pub(crate) comment: String,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct LineState {
@@ -88,12 +101,44 @@ fn describe_return(k: u32) -> String {
         libc::SECCOMP_RET_KILL_PROCESS => "return KILL_PROCESS".to_string(),
         libc::SECCOMP_RET_KILL_THREAD => "return KILL".to_string(),
         libc::SECCOMP_RET_TRAP => format!("return TRAP({data})"),
-        libc::SECCOMP_RET_ERRNO => format!("return ERRNO({data})"),
+        libc::SECCOMP_RET_ERRNO => {
+            let errno = Errno::from_raw(data as i32);
+            if data > 0 && errno != Errno::UnknownErrno {
+                format!("return ERRNO({data}) [{errno:?}]")
+            } else {
+                format!("return ERRNO({data})")
+            }
+        }
         libc::SECCOMP_RET_TRACE => format!("return TRACE({data})"),
         libc::SECCOMP_RET_LOG => format!("return LOG({data})"),
         libc::SECCOMP_RET_USER_NOTIF => format!("return USER_NOTIF({data})"),
         _ => format!("return RAW({k:#010x})"),
     }
+}
+
+fn colorize_comment(rule: SockFilter, comment: &str, use_color: bool) -> String {
+    if !use_color {
+        return comment.to_string();
+    }
+    if rule.code == BPF_RET_K {
+        let action = rule.k & libc::SECCOMP_RET_ACTION_FULL;
+        let color = match action {
+            libc::SECCOMP_RET_ALLOW => Some(GREEN),
+            libc::SECCOMP_RET_KILL_PROCESS | libc::SECCOMP_RET_KILL_THREAD => Some(RED),
+            libc::SECCOMP_RET_ERRNO
+            | libc::SECCOMP_RET_TRAP
+            | libc::SECCOMP_RET_TRACE
+            | libc::SECCOMP_RET_LOG
+            | libc::SECCOMP_RET_USER_NOTIF => Some(YELLOW),
+            _ => None,
+        };
+        if let Some(color) = color {
+            return format!("{color}{comment}{RESET}");
+        }
+    } else if comment.contains("[out of bounds]") {
+        return format!("{RED}{comment}{RESET}");
+    }
+    comment.to_string()
 }
 
 fn syscall_name_for_arch(nr: u32, arch: Option<u32>) -> Option<&'static str> {
@@ -231,31 +276,30 @@ fn describe_jmp(line: usize, total: usize, rule: SockFilter, state: LineState) -
     ))
 }
 
-pub(crate) fn format_program(rules: &[SockFilter]) -> String {
-    let mut output = String::new();
-
-    writeln!(&mut output).unwrap();
-    writeln!(&mut output, " line  CODE  JT   JF      K           COMMENT").unwrap();
-    writeln!(
-        &mut output,
-        "=============================================================="
-    )
-    .unwrap();
-
+pub(crate) fn disassemble_rules(
+    rules: &[SockFilter],
+    initial_arch: Option<u32>,
+) -> Vec<DecodedRule> {
     if rules.is_empty() {
-        writeln!(&mut output, " <empty>").unwrap();
-        return output;
+        return Vec::new();
     }
 
     let total = rules.len();
+    let mut decoded = Vec::with_capacity(total);
     let mut incoming: Vec<Option<LineState>> = vec![None; total];
-    incoming[0] = Some(LineState::default());
+    incoming[0] = Some(LineState {
+        load_target: None,
+        arch: initial_arch,
+    });
 
     for (line, rule) in rules.iter().copied().enumerate() {
-        let state = incoming[line].unwrap_or_default();
+        let state = incoming[line].unwrap_or(LineState {
+            load_target: None,
+            arch: initial_arch,
+        });
         let next_line = line + 1;
 
-        let description = match rule.code {
+        let comment = match rule.code {
             BPF_LD_W_ABS => {
                 let (description, next_target) = describe_load_target(rule.k, state.arch);
                 if next_line < total {
@@ -355,7 +399,7 @@ pub(crate) fn format_program(rules: &[SockFilter]) -> String {
             }
             BPF_RET_K => describe_return(rule.k),
             BPF_RET_A => "return A".to_string(),
-            code if (code & BPF_CLASS_MASK) == BPF_ALU => {
+            code if code <= 0xff && (code & BPF_CLASS_MASK) == BPF_ALU => {
                 if next_line < total {
                     merge_state(
                         &mut incoming[next_line],
@@ -372,7 +416,7 @@ pub(crate) fn format_program(rules: &[SockFilter]) -> String {
                     )
                 })
             }
-            code if (code & BPF_CLASS_MASK) == BPF_JMP => {
+            code if code <= 0xff && (code & BPF_CLASS_MASK) == BPF_JMP => {
                 if rule.code == BPF_JMP_JA {
                     if let Some(target) = line
                         .checked_add(1)
@@ -433,13 +477,51 @@ pub(crate) fn format_program(rules: &[SockFilter]) -> String {
             }
         };
 
+        decoded.push(DecodedRule {
+            line,
+            rule,
+            comment,
+        });
+    }
+
+    decoded
+}
+
+pub(crate) fn format_program_with_options(
+    rules: &[SockFilter],
+    initial_arch: Option<u32>,
+    use_color: bool,
+) -> String {
+    let mut output = String::new();
+
+    writeln!(&mut output).unwrap();
+    writeln!(&mut output, " line  CODE  JT   JF      K           COMMENT").unwrap();
+    writeln!(
+        &mut output,
+        "=============================================================="
+    )
+    .unwrap();
+
+    let decoded = disassemble_rules(rules, initial_arch);
+    if decoded.is_empty() {
+        writeln!(&mut output, " <empty>").unwrap();
+        return output;
+    }
+
+    for item in decoded {
+        let rendered_comment = colorize_comment(item.rule, &item.comment, use_color);
         writeln!(
             &mut output,
             " {:04}: 0x{:02x} 0x{:02x} 0x{:02x} 0x{:08x}  {}",
-            line, rule.code, rule.jt, rule.jf, rule.k, description
+            item.line, item.rule.code, item.rule.jt, item.rule.jf, item.rule.k, rendered_comment
         )
         .unwrap();
     }
 
     output
+}
+
+#[cfg(test)]
+pub(crate) fn format_program(rules: &[SockFilter]) -> String {
+    format_program_with_options(rules, None, false)
 }

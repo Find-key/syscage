@@ -23,9 +23,39 @@ pub(crate) struct DecodedRule {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ArchContext {
+    Known(u32),
+    #[default]
+    Unspecified,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum EndianContext {
+    Known(bool),
+    #[default]
+    Unspecified,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct LineState {
     load_target: Option<LoadTarget>,
-    arch: Option<u32>,
+    arch: ArchContext,
+    endian: EndianContext,
+}
+
+impl LineState {
+    fn from_initial_arch(initial_arch: Option<u32>) -> Self {
+        match initial_arch {
+            Some(arch) => Self {
+                load_target: None,
+                arch: ArchContext::Known(arch),
+                endian: EndianContext::Known(arch & AUDIT_ARCH_LE != 0),
+            },
+            None => Self::default(),
+        }
+    }
 }
 
 fn merge_state(slot: &mut Option<LineState>, next: LineState) {
@@ -36,54 +66,71 @@ fn merge_state(slot: &mut Option<LineState>, next: LineState) {
                 existing.load_target = None;
             }
             if existing.arch != next.arch {
-                existing.arch = None;
+                existing.arch = ArchContext::Ambiguous;
+            }
+            if existing.endian != next.endian {
+                existing.endian = EndianContext::Ambiguous;
             }
         }
     }
 }
 
-fn is_little_endian_arch(arch: Option<u32>) -> bool {
-    match arch {
-        Some(value) => value & AUDIT_ARCH_LE != 0,
-        None => cfg!(target_endian = "little"),
+fn known_little_endian(endian: EndianContext) -> Option<bool> {
+    match endian {
+        EndianContext::Known(le) => Some(le),
+        EndianContext::Unspecified => Some(cfg!(target_endian = "little")),
+        EndianContext::Ambiguous => None,
     }
 }
 
-fn describe_load_target(offset: u32, arch: Option<u32>) -> (String, Option<LoadTarget>) {
-    let le = is_little_endian_arch(arch);
-    let (first_half, second_half) = if le { ("low", "high") } else { ("high", "low") };
+fn describe_load_target(offset: u32, endian: EndianContext) -> (String, Option<LoadTarget>) {
+    let halves =
+        known_little_endian(endian).map(|le| if le { ("low", "high") } else { ("high", "low") });
 
     match offset {
         0 => ("A = sys_number".to_string(), Some(LoadTarget::SyscallNr)),
         4 => ("A = arch".to_string(), Some(LoadTarget::Arch)),
-        8 => (
-            format!("A = instruction_pointer_{first_half}"),
-            Some(LoadTarget::Generic(offset)),
-        ),
-        12 => (
-            format!("A = instruction_pointer_{second_half}"),
-            Some(LoadTarget::Generic(offset)),
-        ),
+        8 => match halves {
+            Some((first_half, _)) => (
+                format!("A = instruction_pointer_{first_half}"),
+                Some(LoadTarget::Generic(offset)),
+            ),
+            None => (
+                format!("A = seccomp_data[{offset}]"),
+                Some(LoadTarget::Generic(offset)),
+            ),
+        },
+        12 => match halves {
+            Some((_, second_half)) => (
+                format!("A = instruction_pointer_{second_half}"),
+                Some(LoadTarget::Generic(offset)),
+            ),
+            None => (
+                format!("A = seccomp_data[{offset}]"),
+                Some(LoadTarget::Generic(offset)),
+            ),
+        },
         value if value >= 16 => {
             let relative = value - 16;
             let arg_index = relative / 8;
             let arg_half = relative % 8;
-            if arg_index < 6 && (arg_half == 0 || arg_half == 4) {
-                let half = if arg_half == 0 {
-                    first_half
-                } else {
-                    second_half
-                };
-                (
-                    format!("A = args[{arg_index}]_{half}"),
-                    Some(LoadTarget::Generic(offset)),
-                )
-            } else {
-                (
-                    format!("A = seccomp_data[{offset}]"),
-                    Some(LoadTarget::Generic(offset)),
-                )
+            if let Some((first_half, second_half)) = halves {
+                if arg_index < 6 && (arg_half == 0 || arg_half == 4) {
+                    let half = if arg_half == 0 {
+                        first_half
+                    } else {
+                        second_half
+                    };
+                    return (
+                        format!("A = args[{arg_index}]_{half}"),
+                        Some(LoadTarget::Generic(offset)),
+                    );
+                }
             }
+            (
+                format!("A = seccomp_data[{offset}]"),
+                Some(LoadTarget::Generic(offset)),
+            )
         }
         _ => (
             format!("A = seccomp_data[{offset}]"),
@@ -141,16 +188,16 @@ fn colorize_comment(rule: SockFilter, comment: &str, use_color: bool) -> String 
     comment.to_string()
 }
 
-fn syscall_name_for_arch(nr: u32, arch: Option<u32>) -> Option<&'static str> {
+fn syscall_name_for_arch(nr: u32, arch: ArchContext) -> Option<&'static str> {
     let nr = nr as usize;
     match arch {
-        Some(X86_64) => syscalls::x86_64::Sysno::new(nr).map(|s| s.name()),
-        Some(I386) => syscalls::x86::Sysno::new(nr).map(|s| s.name()),
-        Some(AARCH64) => syscalls::aarch64::Sysno::new(nr).map(|s| s.name()),
-        Some(ARM) => syscalls::arm::Sysno::new(nr).map(|s| s.name()),
-        Some(RISCV64) => syscalls::riscv64::Sysno::new(nr).map(|s| s.name()),
-        None => syscalls::Sysno::new(nr).map(|s| s.name()),
-        _ => None,
+        ArchContext::Known(X86_64) => syscalls::x86_64::Sysno::new(nr).map(|s| s.name()),
+        ArchContext::Known(I386) => syscalls::x86::Sysno::new(nr).map(|s| s.name()),
+        ArchContext::Known(AARCH64) => syscalls::aarch64::Sysno::new(nr).map(|s| s.name()),
+        ArchContext::Known(ARM) => syscalls::arm::Sysno::new(nr).map(|s| s.name()),
+        ArchContext::Known(RISCV64) => syscalls::riscv64::Sysno::new(nr).map(|s| s.name()),
+        ArchContext::Unspecified => syscalls::Sysno::new(nr).map(|s| s.name()),
+        ArchContext::Ambiguous | ArchContext::Known(_) => None,
     }
 }
 
@@ -258,6 +305,7 @@ fn describe_jmp(line: usize, total: usize, rule: SockFilter, state: LineState) -
     let op = rule.code & BPF_OP_MASK;
     let src = rule.code & BPF_SRC_MASK;
     let rhs = match src {
+        BPF_K if op == BPF_JSET => format!("{:#x}", rule.k),
         BPF_K => describe_value(rule.k, state),
         BPF_X => "X".to_string(),
         _ => return None,
@@ -284,30 +332,25 @@ pub(crate) fn disassemble_rules(
         return Vec::new();
     }
 
+    let initial_state = LineState::from_initial_arch(initial_arch);
     let total = rules.len();
     let mut decoded = Vec::with_capacity(total);
     let mut incoming: Vec<Option<LineState>> = vec![None; total];
-    incoming[0] = Some(LineState {
-        load_target: None,
-        arch: initial_arch,
-    });
+    incoming[0] = Some(initial_state);
 
     for (line, rule) in rules.iter().copied().enumerate() {
-        let state = incoming[line].unwrap_or(LineState {
-            load_target: None,
-            arch: initial_arch,
-        });
+        let state = incoming[line].unwrap_or(initial_state);
         let next_line = line + 1;
 
         let comment = match rule.code {
             BPF_LD_W_ABS => {
-                let (description, next_target) = describe_load_target(rule.k, state.arch);
+                let (description, next_target) = describe_load_target(rule.k, state.endian);
                 if next_line < total {
                     merge_state(
                         &mut incoming[next_line],
                         LineState {
                             load_target: next_target,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -319,7 +362,7 @@ pub(crate) fn disassemble_rules(
                         &mut incoming[next_line],
                         LineState {
                             load_target: None,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -331,7 +374,7 @@ pub(crate) fn disassemble_rules(
                         &mut incoming[next_line],
                         LineState {
                             load_target: None,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -343,7 +386,7 @@ pub(crate) fn disassemble_rules(
                         &mut incoming[next_line],
                         LineState {
                             load_target: None,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -391,7 +434,7 @@ pub(crate) fn disassemble_rules(
                         &mut incoming[next_line],
                         LineState {
                             load_target: None,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -405,7 +448,7 @@ pub(crate) fn disassemble_rules(
                         &mut incoming[next_line],
                         LineState {
                             load_target: None,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -426,15 +469,26 @@ pub(crate) fn disassemble_rules(
                         merge_state(&mut incoming[target], state);
                     }
                 } else {
-                    let true_state = if rule.code == BPF_JMP_JEQ_K
+                    let (true_state, false_state) = if rule.code == BPF_JMP_JEQ_K
                         && state.load_target == Some(LoadTarget::Arch)
                     {
-                        LineState {
+                        let true_branch = LineState {
                             load_target: state.load_target,
-                            arch: Some(rule.k),
-                        }
+                            arch: ArchContext::Known(rule.k),
+                            endian: EndianContext::Known(rule.k & AUDIT_ARCH_LE != 0),
+                        };
+                        let false_branch = if state.arch == ArchContext::Known(rule.k) {
+                            LineState {
+                                load_target: state.load_target,
+                                arch: ArchContext::Ambiguous,
+                                endian: EndianContext::Ambiguous,
+                            }
+                        } else {
+                            state
+                        };
+                        (true_branch, false_branch)
                     } else {
-                        state
+                        (state, state)
                     };
 
                     if let Some(target) = line
@@ -449,7 +503,7 @@ pub(crate) fn disassemble_rules(
                         .and_then(|v| v.checked_add(usize::from(rule.jf)))
                         .filter(|&idx| idx < total)
                     {
-                        merge_state(&mut incoming[target], state);
+                        merge_state(&mut incoming[target], false_state);
                     }
                 }
 
@@ -466,7 +520,7 @@ pub(crate) fn disassemble_rules(
                         &mut incoming[next_line],
                         LineState {
                             load_target: None,
-                            arch: state.arch,
+                            ..state
                         },
                     );
                 }
@@ -524,4 +578,264 @@ pub(crate) fn format_program_with_options(
 #[cfg(test)]
 pub(crate) fn format_program(rules: &[SockFilter]) -> String {
     format_program_with_options(rules, None, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_program_with_options;
+    use crate::seccomp::bpf::{
+        SockFilter, AARCH64, BPF_JMP_JEQ_K, BPF_JMP_JSET_K, BPF_LD_W_ABS, BPF_RET_K, I386, PPC64,
+        X86_64,
+    };
+
+    #[test]
+    fn conflicting_arch_join_keeps_raw_syscall_number_instead_of_host_name() {
+        let rules = [
+            // 0: A = arch
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            // 1: if (A == ARCH_I386) goto 0004 (join)
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 2,
+                jf: 0,
+                k: I386,
+            },
+            // 2: if (A == ARCH_AARCH64) goto 0004 (join) else goto 0003 (kill)
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 1,
+                jf: 0,
+                k: AARCH64,
+            },
+            // 3: return KILL
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_KILL_THREAD,
+            },
+            // 4 (join of I386 & AARCH64): A = sys_number
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // 5: compare against 11 -> must remain 0xb, NOT host's munmap/execve/getxattr
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 1,
+                jf: 0,
+                k: 11,
+            },
+            // 6: return KILL
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_KILL_THREAD,
+            },
+            // 7: return ALLOW
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+
+        for initial in [None, Some(X86_64), Some(AARCH64)] {
+            let output = format_program_with_options(&rules, initial, false);
+            assert!(
+                output.contains("0005: 0x15 0x01 0x00 0x0000000b  if (A == 0xb) goto 0007"),
+                "expected raw syscall number on arch conflict (initial={initial:?}):\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn consistent_arch_join_still_resolves_target_arch_syscall_name() {
+        let rules = [
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            // 1: if (A == ARCH_I386) goto 0004 else line 2
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 2,
+                jf: 0,
+                k: I386,
+            },
+            // 2: redundant branch that also binds I386 and jumps to 4 else line 3 (kill)
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 1,
+                jf: 0,
+                k: I386,
+            },
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_KILL_THREAD,
+            },
+            // 4 (both incoming edges have Known(I386)): A = sys_number
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 0,
+                k: 11,
+            },
+        ];
+
+        let output = format_program_with_options(&rules, Some(X86_64), false);
+        assert!(output.contains("0005: 0x15 0x00 0x00 0x0000000b  if (A == execve) continue"));
+    }
+
+    #[test]
+    fn false_branch_of_arch_equality_invalidates_known_arch_and_mixed_endian_join_is_neutral() {
+        let rules = [
+            // 0: A = arch (initial_arch = X86_64)
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            // 1: if (A == ARCH_X86_64) goto 0004 -> false branch at line 2 cannot assume X86_64
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 2,
+                jf: 0,
+                k: X86_64,
+            },
+            // 2 (A != ARCH_X86_64): A = sys_number
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // 3: 11 must stay 0xb (not munmap)
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 0,
+                k: 11,
+            },
+            // 4: return ALLOW
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+        let output = format_program_with_options(&rules, Some(X86_64), false);
+        assert!(
+            output.contains("0003: 0x15 0x00 0x00 0x0000000b  if (A == 0xb) continue"),
+            "false branch should not inherit excluded X86_64 arch:\n{output}"
+        );
+
+        let mixed_endian = [
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 2,
+                jf: 0,
+                k: PPC64,
+            },
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 1,
+                jf: 0,
+                k: X86_64,
+            },
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_KILL_THREAD,
+            },
+            // 4 (join of big-endian PPC64 and little-endian X86_64): A = seccomp_data[16]
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 16,
+            },
+        ];
+        let mixed_out = format_program_with_options(&mixed_endian, None, false);
+        assert!(
+            mixed_out.contains("0004: 0x20 0x00 0x00 0x00000010  A = seccomp_data[16]"),
+            "mixed-endian join should not guess low/high:\n{mixed_out}"
+        );
+    }
+
+    #[test]
+    fn jset_formats_bitmask_as_hex_even_when_load_target_is_syscall_or_arch() {
+        let rules = [
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // k = 0x1 is `write` on x86_64, but JSET is a bitmask test.
+            SockFilter {
+                code: BPF_JMP_JSET_K,
+                jt: 2,
+                jf: 0,
+                k: 0x1,
+            },
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 4,
+            },
+            // k = 0x8 matches AUDIT_ARCH_MIPS, but JSET is a bitmask test.
+            SockFilter {
+                code: BPF_JMP_JSET_K,
+                jt: 0,
+                jf: 0,
+                k: 0x8,
+            },
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+
+        let output = format_program_with_options(&rules, Some(X86_64), false);
+        assert!(
+            output.contains("0001: 0x45 0x02 0x00 0x00000001  if ((A & 0x1) != 0) goto 0004"),
+            "JSET on sys_number must keep hex mask:\n{output}"
+        );
+        assert!(
+            output.contains("0003: 0x45 0x00 0x00 0x00000008  if ((A & 0x8) != 0) continue"),
+            "JSET on arch must keep hex mask:\n{output}"
+        );
+    }
 }

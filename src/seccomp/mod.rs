@@ -7,9 +7,10 @@ use nix::errno::Errno;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{execvp, fork, ForkResult, Pid};
+use nix::unistd::{fork, ForkResult, Pid};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -427,24 +428,54 @@ fn write_stderr_with_errno(prefix: &[u8], errno: i32) {
     write_stderr_raw(&buf[..pos]);
 }
 
-fn child_exec(program: &CString, args: &[CString], redirect_stdout_to_stderr: bool) -> ! {
-    let argv: Vec<&CStr> = args.iter().map(CString::as_c_str).collect();
+fn child_exec_seized(
+    program: *const libc::c_char,
+    argv_ptrs: *const *const libc::c_char,
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+    redirect_stdout_to_stderr: bool,
+) -> ! {
+    // Async-signal-safe only: no heap allocations or locks after fork().
+    unsafe {
+        libc::close(write_fd);
+    }
 
     if redirect_stdout_to_stderr {
         unsafe {
-            libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO);
+            if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 {
+                let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if devnull >= 0 {
+                    libc::dup2(devnull, libc::STDOUT_FILENO);
+                    libc::close(devnull);
+                }
+            }
         }
     }
 
-    if let Err(err) = ptrace::traceme() {
-        write_stderr_with_errno(b"ptrace(TRACEME) failed", err as i32);
+    let mut ready = 0u8;
+    loop {
+        let rc = unsafe { libc::read(read_fd, (&mut ready as *mut u8).cast(), 1) };
+        if rc == 1 {
+            break;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+        }
         unsafe {
+            libc::close(read_fd);
             libc::_exit(1);
         }
     }
 
-    let err = execvp(program, &argv).expect_err("execvp only returns on failure");
-    write_stderr_with_errno(b"execvp failed", err as i32);
+    unsafe {
+        libc::close(read_fd);
+        libc::execvp(program, argv_ptrs);
+    }
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    write_stderr_with_errno(b"execvp failed", err);
     unsafe {
         libc::_exit(127);
     }
@@ -459,12 +490,90 @@ fn waitpid_retry(pid: Pid, options: Option<WaitPidFlag>) -> nix::Result<WaitStat
     }
 }
 
+fn is_stopping_signal(signal: Signal) -> bool {
+    matches!(
+        signal,
+        Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTTIN | Signal::SIGTTOU
+    )
+}
+
+fn ptrace_listen(pid: Pid) -> Result<()> {
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_LISTEN,
+            pid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = Errno::last();
+    if err == Errno::ESRCH {
+        Ok(())
+    } else {
+        Err(err).with_context(|| format!("failed to call PTRACE_LISTEN on pid {pid}"))
+    }
+}
+
 fn resume_syscall(pid: Pid, signal: Option<Signal>) -> Result<()> {
     match ptrace::syscall(pid, signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
         Err(err) => Err(err).with_context(|| {
             format!("failed to resume pid {pid} with PTRACE_SYSCALL (signal={signal:?})")
         }),
+    }
+}
+
+fn try_open_pidfd(pid: Pid) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0 as libc::c_uint) };
+    if fd >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    } else {
+        None
+    }
+}
+
+fn send_sigkill_via_pidfd_or_pid(pid: Pid, pidfd: Option<&OwnedFd>) {
+    if let Some(fd) = pidfd {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::ESRCH {
+            return;
+        }
+    }
+    unsafe {
+        libc::kill(pid.as_raw(), libc::SIGKILL);
+    }
+}
+
+fn kill_and_reap_single(pid: Pid) {
+    unsafe {
+        libc::kill(pid.as_raw(), libc::SIGKILL);
+    }
+    while let Ok(status) = waitpid_retry(pid, Some(WaitPidFlag::__WALL)) {
+        match status {
+            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => break,
+            WaitStatus::Stopped(tid, _)
+            | WaitStatus::PtraceSyscall(tid)
+            | WaitStatus::PtraceEvent(tid, _, _) => unsafe {
+                libc::kill(tid.as_raw(), libc::SIGKILL);
+            },
+            _ => {}
+        }
     }
 }
 
@@ -489,7 +598,7 @@ fn terminate_all_tracees(tracees: &HashSet<Pid>) {
 struct TimeoutWatchdog {
     done: Arc<(Mutex<bool>, Condvar)>,
     timed_out: Arc<AtomicBool>,
-    tracked_pids: Arc<Mutex<HashSet<Pid>>>,
+    tracked_pids: Arc<Mutex<HashMap<Pid, Option<OwnedFd>>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -497,7 +606,9 @@ impl TimeoutWatchdog {
     fn start(root_pid: Pid, timeout_secs: Option<u64>) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let tracked_pids = Arc::new(Mutex::new(HashSet::from([root_pid])));
+        let mut initial = HashMap::new();
+        initial.insert(root_pid, try_open_pidfd(root_pid));
+        let tracked_pids = Arc::new(Mutex::new(initial));
 
         let handle = timeout_secs.map(|secs| {
             let done = Arc::clone(&done);
@@ -513,14 +624,9 @@ impl TimeoutWatchdog {
                 if !*guard {
                     timed_out.store(true, Ordering::SeqCst);
                     if let Ok(pids) = tracked_pids.lock() {
-                        for &pid in pids.iter() {
-                            unsafe {
-                                libc::kill(pid.as_raw(), libc::SIGKILL);
-                            }
+                        for (&pid, pidfd) in pids.iter() {
+                            send_sigkill_via_pidfd_or_pid(pid, pidfd.as_ref());
                         }
-                    }
-                    unsafe {
-                        libc::kill(root_pid.as_raw(), libc::SIGKILL);
                     }
                 }
             })
@@ -536,7 +642,7 @@ impl TimeoutWatchdog {
 
     fn track(&self, pid: Pid) {
         if let Ok(mut pids) = self.tracked_pids.lock() {
-            pids.insert(pid);
+            pids.entry(pid).or_insert_with(|| try_open_pidfd(pid));
         }
     }
 
@@ -550,7 +656,7 @@ impl TimeoutWatchdog {
         self.timed_out.load(Ordering::SeqCst)
     }
 
-    fn stop(mut self) {
+    fn stop_in_place(&mut self) {
         let (lock, cvar) = &*self.done;
         if let Ok(mut finished) = lock.lock() {
             *finished = true;
@@ -559,7 +665,25 @@ impl TimeoutWatchdog {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        if let Ok(mut pids) = self.tracked_pids.lock() {
+            pids.clear();
+        }
     }
+}
+
+impl Drop for TimeoutWatchdog {
+    fn drop(&mut self) {
+        self.stop_in_place();
+    }
+}
+
+fn create_cloexec_pipe() -> Result<(libc::c_int, libc::c_int)> {
+    let mut fds = [0 as libc::c_int; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("pipe2 failed");
+    }
+    Ok((fds[0], fds[1]))
 }
 
 pub fn check(binary: String, args: Vec<String>, options: TraceOptions) -> Result<()> {
@@ -572,10 +696,36 @@ pub fn check(binary: String, args: Vec<String>, options: TraceOptions) -> Result
 
     let program = CString::new(binary.as_str()).context("binary path contains NUL byte")?;
     let argv = build_argv(&program, &args)?;
+    let argv_ptrs: Vec<*const libc::c_char> = argv
+        .iter()
+        .map(|arg| arg.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let (read_fd, write_fd) = create_cloexec_pipe()?;
 
-    match unsafe { fork() }.context("fork failed")? {
-        ForkResult::Child => child_exec(&program, &argv, options.json),
-        ForkResult::Parent { child } => trace_child(child, &binary, &args, options),
+    match unsafe { fork() } {
+        Ok(ForkResult::Child) => {
+            child_exec_seized(
+                program.as_ptr(),
+                argv_ptrs.as_ptr(),
+                read_fd,
+                write_fd,
+                options.json,
+            );
+        }
+        Ok(ForkResult::Parent { child }) => {
+            unsafe {
+                libc::close(read_fd);
+            }
+            trace_child(child, write_fd, &binary, &args, options)
+        }
+        Err(err) => {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            Err(err).context("fork failed")
+        }
     }
 }
 
@@ -685,25 +835,35 @@ fn handle_pending_exit(
     }
 }
 
-fn trace_child(root_pid: Pid, binary: &str, args: &[String], options: TraceOptions) -> Result<()> {
+fn cleanup_exec_state(
+    tid: Pid,
+    former_tid: Option<Pid>,
+    started_tracees: &mut HashSet<Pid>,
+    pending_filters: &mut HashMap<Pid, PendingSeccomp>,
+    watchdog: &TimeoutWatchdog,
+) {
+    pending_filters.remove(&tid);
+    if let Some(old_tid) = former_tid {
+        if old_tid.as_raw() > 0 && old_tid != tid {
+            started_tracees.remove(&old_tid);
+            watchdog.untrack(old_tid);
+            pending_filters.remove(&old_tid);
+        }
+    }
+    started_tracees.insert(tid);
+    watchdog.track(tid);
+}
+
+fn trace_child(
+    root_pid: Pid,
+    ready_write_fd: libc::c_int,
+    binary: &str,
+    args: &[String],
+    options: TraceOptions,
+) -> Result<()> {
     let use_color = !options.json && should_use_color(options.color);
     if !options.json {
         println!("Monitoring child process PID: {root_pid}");
-    }
-
-    match waitpid_retry(root_pid, None).context("failed to wait for child startup")? {
-        WaitStatus::Stopped(_, _)
-        | WaitStatus::PtraceEvent(_, _, _)
-        | WaitStatus::PtraceSyscall(_) => {}
-        WaitStatus::Exited(_, status) => {
-            bail!("child exited before tracing started with status {status}");
-        }
-        WaitStatus::Signaled(_, signal, _) => {
-            bail!("child died before tracing started with signal {signal:?}");
-        }
-        status => {
-            bail!("unexpected child startup status: {status:?}");
-        }
     }
 
     let ptrace_options = ptrace::Options::PTRACE_O_TRACESYSGOOD
@@ -713,37 +873,104 @@ fn trace_child(root_pid: Pid, binary: &str, args: &[String], options: TraceOptio
         | ptrace::Options::PTRACE_O_TRACECLONE
         | ptrace::Options::PTRACE_O_TRACEEXEC;
 
-    ptrace::setoptions(root_pid, ptrace_options).context("failed to configure ptrace options")?;
-    ptrace::syscall(root_pid, None).context("failed to resume child after startup stop")?;
+    if let Err(err) = ptrace::seize(root_pid, ptrace_options) {
+        unsafe {
+            libc::close(ready_write_fd);
+        }
+        kill_and_reap_single(root_pid);
+        return Err(err).context("failed to seize child with ptrace");
+    }
 
-    let watchdog = TimeoutWatchdog::start(root_pid, options.timeout_secs);
+    let signal_byte = [1u8];
+    let write_rc = unsafe { libc::write(ready_write_fd, signal_byte.as_ptr().cast(), 1) };
+    unsafe {
+        libc::close(ready_write_fd);
+    }
+    if write_rc != 1 {
+        kill_and_reap_single(root_pid);
+        bail!("failed to signal tracee startup pipe");
+    }
+
+    loop {
+        match waitpid_retry(root_pid, Some(WaitPidFlag::__WALL))
+            .context("failed to wait for child startup")?
+        {
+            WaitStatus::PtraceEvent(pid, _, event)
+                if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
+            {
+                if let Err(err) = ptrace::syscall(pid, None) {
+                    kill_and_reap_single(root_pid);
+                    return Err(err).context("failed to resume child after startup exec");
+                }
+                break;
+            }
+            WaitStatus::PtraceEvent(pid, sig, event)
+                if event == ptrace::Event::PTRACE_EVENT_STOP as i32 =>
+            {
+                let res = if is_stopping_signal(sig) {
+                    ptrace_listen(pid)
+                } else {
+                    ptrace::cont(pid, None)
+                        .or_else(|e| if e == Errno::ESRCH { Ok(()) } else { Err(e) })
+                        .context("failed to continue child during startup")
+                };
+                if let Err(err) = res {
+                    kill_and_reap_single(root_pid);
+                    return Err(err);
+                }
+            }
+            WaitStatus::Stopped(pid, sig) => {
+                if let Err(err) = ptrace::cont(pid, sig) {
+                    kill_and_reap_single(root_pid);
+                    return Err(err).context("failed to forward signal during startup");
+                }
+            }
+            WaitStatus::Exited(_, status) => {
+                bail!("child exited before tracing started with status {status}");
+            }
+            WaitStatus::Signaled(_, signal, _) => {
+                bail!("child died before tracing started with signal {signal:?}");
+            }
+            status => {
+                kill_and_reap_single(root_pid);
+                bail!("unexpected child startup status: {status:?}");
+            }
+        }
+    }
+
+    let mut watchdog = TimeoutWatchdog::start(root_pid, options.timeout_secs);
 
     let mut started_tracees: HashSet<Pid> = HashSet::from([root_pid]);
     let mut pending_filters: HashMap<Pid, PendingSeccomp> = HashMap::new();
     let mut captured_events: Vec<CapturedEvent> = Vec::new();
     let mut trace_errors = Vec::new();
     let mut stopped_after_filter = false;
+    let mut timed_out = false;
 
-    loop {
+    let loop_result: Result<()> = loop {
         if stopped_after_filter {
+            watchdog.stop_in_place();
             if !options.json {
                 println!("Stopping tracee after filter installation");
             }
             terminate_all_tracees(&started_tracees);
-            break;
+            break Ok(());
         }
         if watchdog.is_timed_out() {
+            timed_out = true;
+            watchdog.stop_in_place();
             terminate_all_tracees(&started_tracees);
-            break;
+            break Ok(());
         }
 
         let status = match waitpid_retry(Pid::from_raw(-1), Some(WaitPidFlag::__WALL)) {
             Ok(status) => status,
-            Err(Errno::ECHILD) => break,
-            Err(err) => {
-                watchdog.stop();
-                return Err(err).context("waitpid failed while tracing child");
+            Err(Errno::ECHILD) => {
+                watchdog.stop_in_place();
+                timed_out = watchdog.is_timed_out();
+                break Ok(());
             }
+            Err(err) => break Err(err).context("waitpid failed while tracing child"),
         };
 
         match status {
@@ -810,31 +1037,70 @@ fn trace_child(root_pid: Pid, binary: &str, args: &[String], options: TraceOptio
                         trace_errors.push(format!("failed to fetch syscall info for {tid}: {err}"));
                     }
                 }
-                resume_syscall(tid, None)?;
+                if let Err(err) = resume_syscall(tid, None) {
+                    break Err(err);
+                }
             }
-            WaitStatus::PtraceEvent(tid, _, event) => {
+            WaitStatus::PtraceEvent(tid, signal, event) => {
                 started_tracees.insert(tid);
                 watchdog.track(tid);
                 if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 {
-                    pending_filters.remove(&tid);
+                    let former_tid = ptrace::getevent(tid)
+                        .ok()
+                        .map(|raw| Pid::from_raw(raw as i32));
+                    cleanup_exec_state(
+                        tid,
+                        former_tid,
+                        &mut started_tracees,
+                        &mut pending_filters,
+                        &watchdog,
+                    );
+                    if let Err(err) = resume_syscall(tid, None) {
+                        break Err(err);
+                    }
+                } else if event == ptrace::Event::PTRACE_EVENT_FORK as i32
+                    || event == ptrace::Event::PTRACE_EVENT_VFORK as i32
+                    || event == ptrace::Event::PTRACE_EVENT_CLONE as i32
+                {
+                    if let Ok(raw_child_tid) = ptrace::getevent(tid) {
+                        let child_tid = Pid::from_raw(raw_child_tid as i32);
+                        if child_tid.as_raw() > 0 {
+                            started_tracees.insert(child_tid);
+                            watchdog.track(child_tid);
+                        }
+                    }
+                    if let Err(err) = resume_syscall(tid, None) {
+                        break Err(err);
+                    }
+                } else if event == ptrace::Event::PTRACE_EVENT_STOP as i32 {
+                    let res = if is_stopping_signal(signal) {
+                        ptrace_listen(tid)
+                    } else {
+                        resume_syscall(tid, None)
+                    };
+                    if let Err(err) = res {
+                        break Err(err);
+                    }
+                } else if let Err(err) = resume_syscall(tid, None) {
+                    break Err(err);
                 }
-                resume_syscall(tid, None)?;
             }
             WaitStatus::Stopped(tid, signal) => {
+                started_tracees.insert(tid);
                 watchdog.track(tid);
-                let delivered = if signal == Signal::SIGSTOP && started_tracees.insert(tid) {
-                    None
-                } else {
-                    Some(signal)
-                };
-                resume_syscall(tid, delivered)?;
+                if let Err(err) = resume_syscall(tid, Some(signal)) {
+                    break Err(err);
+                }
             }
             WaitStatus::Continued(_) | WaitStatus::StillAlive => {}
         }
-    }
+    };
 
-    let timed_out = watchdog.is_timed_out();
-    watchdog.stop();
+    watchdog.stop_in_place();
+    if let Err(err) = loop_result {
+        terminate_all_tracees(&started_tracees);
+        return Err(err);
+    }
 
     if timed_out {
         let secs = options.timeout_secs.unwrap_or(0);
@@ -1302,5 +1568,48 @@ mod tests {
         assert!(json.contains("\"failed_tid\": 1234"));
         assert!(json.contains("\"status\": \"loaded\""));
         assert!(json.contains("\"failed_tid\": null"));
+    }
+
+    #[test]
+    fn cleanup_exec_state_removes_former_tid_and_stale_pending_entries() {
+        use super::{cleanup_exec_state, InstallSource, PendingSeccomp, TimeoutWatchdog};
+        use nix::unistd::Pid;
+        use std::collections::{HashMap, HashSet};
+
+        let leader = Pid::from_raw(2001);
+        let worker = Pid::from_raw(2002);
+
+        let watchdog = TimeoutWatchdog::start(leader, None);
+        watchdog.track(worker);
+
+        let mut started_tracees = HashSet::from([leader, worker]);
+        let mut pending_filters = HashMap::new();
+        pending_filters.insert(
+            leader,
+            PendingSeccomp::Strict {
+                source: InstallSource::PrctlStrict,
+            },
+        );
+        pending_filters.insert(
+            worker,
+            PendingSeccomp::Strict {
+                source: InstallSource::PrctlStrict,
+            },
+        );
+
+        cleanup_exec_state(
+            leader,
+            Some(worker),
+            &mut started_tracees,
+            &mut pending_filters,
+            &watchdog,
+        );
+
+        assert!(started_tracees.contains(&leader));
+        assert!(!started_tracees.contains(&worker));
+        assert!(pending_filters.is_empty());
+        let tracked = watchdog.tracked_pids.lock().unwrap();
+        assert!(tracked.contains_key(&leader));
+        assert!(!tracked.contains_key(&worker));
     }
 }

@@ -29,7 +29,7 @@ enum Commands {
         stop_after_filter: bool,
 
         /// Abort tracing and kill tracees if execution exceeds this many seconds
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
         timeout: Option<u64>,
 
         /// Output captured seccomp events in JSON format

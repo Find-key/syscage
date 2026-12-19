@@ -76,20 +76,53 @@ fn run_syscage_failure(binary: &Path, flags: &[&str]) -> String {
 
 fn ptrace_is_permitted() -> bool {
     use nix::sys::ptrace;
-    use nix::sys::wait::{waitpid, WaitStatus};
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
     use nix::unistd::{fork, ForkResult};
     use std::sync::OnceLock;
 
     static PERMITTED: OnceLock<bool> = OnceLock::new();
-    *PERMITTED.get_or_init(|| match unsafe { fork() } {
-        Ok(ForkResult::Child) => {
-            let code = if ptrace::traceme().is_ok() { 0 } else { 1 };
-            unsafe { libc::_exit(code) };
+    *PERMITTED.get_or_init(|| {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return false;
         }
-        Ok(ForkResult::Parent { child }) => {
-            matches!(waitpid(child, None), Ok(WaitStatus::Exited(_, 0)))
+        match unsafe { fork() } {
+            Ok(ForkResult::Child) => unsafe {
+                libc::close(fds[1]);
+                let mut b = 0u8;
+                let _ = libc::read(fds[0], (&mut b as *mut u8).cast(), 1);
+                libc::close(fds[0]);
+                libc::_exit(0);
+            },
+            Ok(ForkResult::Parent { child }) => {
+                unsafe {
+                    libc::close(fds[0]);
+                }
+                let seized = ptrace::seize(child, ptrace::Options::PTRACE_O_EXITKILL).is_ok();
+                unsafe {
+                    let b = [1u8];
+                    let _ = libc::write(fds[1], b.as_ptr().cast(), 1);
+                    libc::close(fds[1]);
+                }
+                loop {
+                    match waitpid(child, Some(WaitPidFlag::__WALL)) {
+                        Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => break,
+                        Ok(_) => {
+                            let _ = ptrace::cont(child, None);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seized
+            }
+            Err(_) => {
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                false
+            }
         }
-        Err(_) => false,
     })
 }
 
@@ -400,4 +433,67 @@ fn seccomp_and_prctl_dirty_upper32_bits_are_still_detected() {
     assert!(!output.contains("unknown="));
     assert!(output.contains("prctl(PR_SET_SECCOMP)"));
     assert!(output.contains("dirty upper32 filters installed"));
+}
+
+#[test]
+fn non_main_thread_exec_cleans_former_tid_and_traces_new_image() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture_with_flags("seccomp_thread_exec", &["-pthread"]);
+    let output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+
+    assert!(output.contains("pre_exec_pid="));
+    assert!(output.contains("post_exec_pid="));
+    assert!(output.contains("=== Seccomp filter detected ==="));
+    assert!(output.contains("Status: loaded"));
+    assert!(output.contains("post_exec_filter_installed"));
+    assert!(output.contains("Child exit with 0"));
+}
+
+#[test]
+fn group_stop_waits_for_sigcont_before_resuming_tracee() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_group_stop");
+    let output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+
+    let before_idx = output
+        .find("before_stop")
+        .expect("missing before_stop marker");
+    let sigcont_idx = output
+        .find("sending_sigcont")
+        .expect("missing sending_sigcont marker");
+    let after_idx = output
+        .find("after_sigcont")
+        .expect("missing after_sigcont marker");
+    assert!(
+        before_idx < sigcont_idx && sigcont_idx < after_idx,
+        "tracee resumed before SIGCONT:\n{output}"
+    );
+    assert!(output.contains("=== Seccomp filter detected ==="));
+    assert!(output.contains("Status: loaded"));
+}
+
+#[test]
+fn signal_killed_tracee_cleans_up_and_reports_signal() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_signal_exit");
+    let output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+
+    assert!(output.contains("Status: failed (EINVAL"));
+    assert!(output.contains("Child killed by SIGUSR1"));
+}
+
+#[test]
+fn zero_timeout_argument_is_rejected_by_cli() {
+    let syscage = env!("CARGO_BIN_EXE_syscage");
+    let output = Command::new(syscage)
+        .args(["checkbox", "--timeout", "0", "/bin/true"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }

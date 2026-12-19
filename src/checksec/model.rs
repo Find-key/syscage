@@ -34,6 +34,27 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FeatureMarkerStatus {
+    Marked,
+    Cleared,
+    NotDeclared,
+    NotApplicable,
+    Invalid,
+}
+
+impl FeatureMarkerStatus {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Marked => "Marked",
+            Self::Cleared => "Cleared",
+            Self::NotDeclared => "Not Declared",
+            Self::NotApplicable => "N/A",
+            Self::Invalid => "Invalid",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PieStatus {
     Enabled,
@@ -47,10 +68,10 @@ pub(crate) struct ChecksecReport {
     pub(crate) path: PathBuf,
     pub(crate) arch: String,
     pub(crate) relro: RelroStatus,
-    pub(crate) shstk: Status,
-    pub(crate) ibt: Status,
-    pub(crate) pac: Status,
-    pub(crate) bti: Status,
+    pub(crate) shstk: FeatureMarkerStatus,
+    pub(crate) ibt: FeatureMarkerStatus,
+    pub(crate) pac: FeatureMarkerStatus,
+    pub(crate) bti: FeatureMarkerStatus,
     pub(crate) canary: Status,
     pub(crate) nx: Status,
     pub(crate) pie: PieStatus,

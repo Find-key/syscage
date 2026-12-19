@@ -12,7 +12,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
+use super::model::{ChecksecReport, FeatureMarkerStatus, PieStatus, RelroStatus, Status};
 
 const MAX_ELF_FILE_SIZE: u64 = 512 * 1024 * 1024;
 const GNU_PROPERTY_AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
@@ -453,9 +453,12 @@ fn read_gnu_property_and_feature(
     state.finish()
 }
 
-fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
+fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (FeatureMarkerStatus, FeatureMarkerStatus) {
     if elf.header.e_machine != header::EM_X86_64 && elf.header.e_machine != header::EM_386 {
-        return (Status::Unknown, Status::Unknown);
+        return (
+            FeatureMarkerStatus::NotApplicable,
+            FeatureMarkerStatus::NotApplicable,
+        );
     }
 
     const GNU_PROPERTY_X86_FEATURE_1_IBT: u32 = 1 << 0;
@@ -464,25 +467,36 @@ fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     match read_gnu_property_and_feature(elf, data, GNU_PROPERTY_X86_FEATURE_1_AND) {
         GnuPropertyLookup::Found(feature_bits) => {
             let ibt = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_IBT != 0 {
-                Status::Enabled
+                FeatureMarkerStatus::Marked
             } else {
-                Status::Disabled
+                FeatureMarkerStatus::Cleared
             };
             let shstk = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_SHSTK != 0 {
-                Status::Enabled
+                FeatureMarkerStatus::Marked
             } else {
-                Status::Disabled
+                FeatureMarkerStatus::Cleared
             };
             (shstk, ibt)
         }
-        GnuPropertyLookup::NotDeclared => (Status::Disabled, Status::Disabled),
-        GnuPropertyLookup::Malformed => (Status::Unknown, Status::Unknown),
+        GnuPropertyLookup::NotDeclared => (
+            FeatureMarkerStatus::NotDeclared,
+            FeatureMarkerStatus::NotDeclared,
+        ),
+        GnuPropertyLookup::Malformed => {
+            (FeatureMarkerStatus::Invalid, FeatureMarkerStatus::Invalid)
+        }
     }
 }
 
-fn detect_aarch64_pac_bti(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
+fn detect_aarch64_pac_bti(
+    elf: &Elf<'_>,
+    data: &[u8],
+) -> (FeatureMarkerStatus, FeatureMarkerStatus) {
     if elf.header.e_machine != header::EM_AARCH64 {
-        return (Status::Unknown, Status::Unknown);
+        return (
+            FeatureMarkerStatus::NotApplicable,
+            FeatureMarkerStatus::NotApplicable,
+        );
     }
 
     const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 1 << 0;
@@ -491,19 +505,24 @@ fn detect_aarch64_pac_bti(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     match read_gnu_property_and_feature(elf, data, GNU_PROPERTY_AARCH64_FEATURE_1_AND) {
         GnuPropertyLookup::Found(feature_bits) => {
             let bti = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0 {
-                Status::Enabled
+                FeatureMarkerStatus::Marked
             } else {
-                Status::Disabled
+                FeatureMarkerStatus::Cleared
             };
             let pac = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_PAC != 0 {
-                Status::Enabled
+                FeatureMarkerStatus::Marked
             } else {
-                Status::Disabled
+                FeatureMarkerStatus::Cleared
             };
             (pac, bti)
         }
-        GnuPropertyLookup::NotDeclared => (Status::Disabled, Status::Disabled),
-        GnuPropertyLookup::Malformed => (Status::Unknown, Status::Unknown),
+        GnuPropertyLookup::NotDeclared => (
+            FeatureMarkerStatus::NotDeclared,
+            FeatureMarkerStatus::NotDeclared,
+        ),
+        GnuPropertyLookup::Malformed => {
+            (FeatureMarkerStatus::Invalid, FeatureMarkerStatus::Invalid)
+        }
     }
 }
 

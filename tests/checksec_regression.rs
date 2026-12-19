@@ -321,8 +321,8 @@ fn cet_enabled_binary_reports_shstk_and_ibt_when_toolchain_supports_it() {
     }
 
     let report = parse_report(&run_checksec(&binary));
-    assert_eq!(report.get("IBT").unwrap(), "Enabled");
-    assert_eq!(report.get("SHSTK").unwrap(), "Enabled");
+    assert_eq!(report.get("IBT").unwrap(), "Marked");
+    assert_eq!(report.get("SHSTK").unwrap(), "Marked");
 }
 
 #[test]
@@ -377,8 +377,14 @@ fn explicit_no_cet_flags_report_disabled_features() {
     );
 
     let report = parse_report(&run_checksec(&binary));
-    assert_eq!(report.get("SHSTK").unwrap(), "Disabled");
-    assert_eq!(report.get("IBT").unwrap(), "Disabled");
+    assert!(matches!(
+        report.get("SHSTK").map(String::as_str),
+        Some("Cleared" | "Not Declared")
+    ));
+    assert!(matches!(
+        report.get("IBT").map(String::as_str),
+        Some("Cleared" | "Not Declared")
+    ));
 }
 
 #[test]
@@ -530,8 +536,8 @@ fn sectionless_elf_still_detects_cet_from_pt_note() {
     let sectionless = write_fixture_file("cet-sectionless", &bytes);
 
     let report = checksec_report(&sectionless);
-    assert_eq!(report.get("IBT").unwrap(), "Enabled");
-    assert_eq!(report.get("SHSTK").unwrap(), "Enabled");
+    assert_eq!(report.get("IBT").unwrap(), "Marked");
+    assert_eq!(report.get("SHSTK").unwrap(), "Marked");
 }
 
 #[test]
@@ -686,10 +692,10 @@ fn aarch64_pac_and_bti_are_detected_from_gnu_property_note() {
     let report = checksec_report(&path);
 
     assert_eq!(report.get("Arch").unwrap(), "aarch64-64-little");
-    assert_eq!(report.get("PAC").unwrap(), "Enabled");
-    assert_eq!(report.get("BTI").unwrap(), "Enabled");
-    assert_eq!(report.get("SHSTK").unwrap(), "Unknown");
-    assert_eq!(report.get("IBT").unwrap(), "Unknown");
+    assert_eq!(report.get("PAC").unwrap(), "Marked");
+    assert_eq!(report.get("BTI").unwrap(), "Marked");
+    assert_eq!(report.get("SHSTK").unwrap(), "N/A");
+    assert_eq!(report.get("IBT").unwrap(), "N/A");
 }
 
 #[test]
@@ -846,12 +852,12 @@ fn gnu_property_layouts_agree_for_aarch64_and_x86_64() {
         let aarch64_report = checksec_report(&aarch64_path);
         assert_eq!(
             aarch64_report.get("PAC").unwrap(),
-            "Enabled",
+            "Marked",
             "aarch64 PAC mismatch for {label}"
         );
         assert_eq!(
             aarch64_report.get("BTI").unwrap(),
-            "Enabled",
+            "Marked",
             "aarch64 BTI mismatch for {label}"
         );
 
@@ -864,12 +870,12 @@ fn gnu_property_layouts_agree_for_aarch64_and_x86_64() {
         let x86_report = checksec_report(&x86_path);
         assert_eq!(
             x86_report.get("SHSTK").unwrap(),
-            "Enabled",
+            "Marked",
             "x86 SHSTK mismatch for {label}"
         );
         assert_eq!(
             x86_report.get("IBT").unwrap(),
-            "Enabled",
+            "Marked",
             "x86 IBT mismatch for {label}"
         );
     }
@@ -885,8 +891,8 @@ fn malformed_gnu_property_notes_do_not_hang_or_report_disabled() {
         GnuPropertyLayout::OnlyPtNote,
     );
     let truncated_report = checksec_report(&truncated_note);
-    assert_eq!(truncated_report.get("SHSTK").unwrap(), "Unknown");
-    assert_eq!(truncated_report.get("IBT").unwrap(), "Unknown");
+    assert_eq!(truncated_report.get("SHSTK").unwrap(), "Invalid");
+    assert_eq!(truncated_report.get("IBT").unwrap(), "Invalid");
 
     // 2. Out-of-bounds PT_GNU_PROPERTY segment.
     let mut oob = std::fs::read(&truncated_note).unwrap();
@@ -894,8 +900,8 @@ fn malformed_gnu_property_notes_do_not_hang_or_report_disabled() {
     oob[0x60..0x68].copy_from_slice(&0x4000u64.to_le_bytes()); // p_filesz past EOF
     let oob_path = write_fixture_file("oob-pt-gnu-property.bin", &oob);
     let oob_report = checksec_report(&oob_path);
-    assert_eq!(oob_report.get("SHSTK").unwrap(), "Unknown");
-    assert_eq!(oob_report.get("IBT").unwrap(), "Unknown");
+    assert_eq!(oob_report.get("SHSTK").unwrap(), "Invalid");
+    assert_eq!(oob_report.get("IBT").unwrap(), "Invalid");
 
     // 3. Invalid alignment (p_align = 16) in PT_GNU_PROPERTY.
     let mut bad_align = std::fs::read(&truncated_note).unwrap();
@@ -903,8 +909,8 @@ fn malformed_gnu_property_notes_do_not_hang_or_report_disabled() {
     bad_align[0x70..0x78].copy_from_slice(&16u64.to_le_bytes()); // invalid p_align
     let bad_align_path = write_fixture_file("bad-align-pt-gnu-property.bin", &bad_align);
     let bad_align_report = checksec_report(&bad_align_path);
-    assert_eq!(bad_align_report.get("SHSTK").unwrap(), "Unknown");
-    assert_eq!(bad_align_report.get("IBT").unwrap(), "Unknown");
+    assert_eq!(bad_align_report.get("SHSTK").unwrap(), "Invalid");
+    assert_eq!(bad_align_report.get("IBT").unwrap(), "Invalid");
 
     // 4. Wrong pr_datasz (2 bytes instead of required 4 bytes) for AArch64 FEATURE_1_AND.
     let bad_datasz_note = build_gnu_property_note(0xc000_0000, &[3, 0]);
@@ -915,8 +921,104 @@ fn malformed_gnu_property_notes_do_not_hang_or_report_disabled() {
         GnuPropertyLayout::OnlyPtGnuProperty,
     );
     let bad_datasz_report = checksec_report(&bad_datasz_path);
-    assert_eq!(bad_datasz_report.get("PAC").unwrap(), "Unknown");
-    assert_eq!(bad_datasz_report.get("BTI").unwrap(), "Unknown");
+    assert_eq!(bad_datasz_report.get("PAC").unwrap(), "Invalid");
+    assert_eq!(bad_datasz_report.get("BTI").unwrap(), "Invalid");
+}
+
+#[test]
+fn feature_marker_states_are_consistent_between_terminal_and_json() {
+    // 1. AArch64 with BTI=1, PAC=0 -> Marked vs Cleared; SHSTK/IBT -> N/A
+    let bti_only_note = build_gnu_property_note(0xc000_0000, &1u32.to_le_bytes());
+    let bti_only = write_elf64_with_gnu_property_layout(
+        "aarch64-bti-only.bin",
+        183,
+        &bti_only_note,
+        GnuPropertyLayout::OnlyPtGnuProperty,
+    );
+    let bti_report = checksec_report(&bti_only);
+    assert_eq!(bti_report.get("BTI").unwrap(), "Marked");
+    assert_eq!(bti_report.get("PAC").unwrap(), "Cleared");
+    assert_eq!(bti_report.get("SHSTK").unwrap(), "N/A");
+    assert_eq!(bti_report.get("IBT").unwrap(), "N/A");
+    let bti_json = run_checksec_with_args(&bti_only, &["--json"]);
+    assert!(bti_json.contains("\"bti\": \"Marked\""));
+    assert!(bti_json.contains("\"pac\": \"Cleared\""));
+    assert!(bti_json.contains("\"shstk\": \"N/A\""));
+    assert!(bti_json.contains("\"ibt\": \"N/A\""));
+
+    // 2. AArch64 with no GNU property -> Not Declared
+    let undeclared = write_minimal_elf("aarch64-no-prop.bin", 2, 1, 183, 2);
+    let undeclared_report = checksec_report(&undeclared);
+    assert_eq!(undeclared_report.get("PAC").unwrap(), "Not Declared");
+    assert_eq!(undeclared_report.get("BTI").unwrap(), "Not Declared");
+    let undeclared_json = run_checksec_with_args(&undeclared, &["--json"]);
+    assert!(undeclared_json.contains("\"pac\": \"Not Declared\""));
+    assert!(undeclared_json.contains("\"bti\": \"Not Declared\""));
+
+    // 3. Corrupted GNU property -> Invalid (terminal & JSON match)
+    let malformed = write_elf64_with_gnu_property_layout(
+        "aarch64-malformed-prop.bin",
+        183,
+        &[1, 2, 3, 4],
+        GnuPropertyLayout::OnlyPtGnuProperty,
+    );
+    let malformed_report = checksec_report(&malformed);
+    assert_eq!(malformed_report.get("PAC").unwrap(), "Invalid");
+    assert_eq!(malformed_report.get("BTI").unwrap(), "Invalid");
+    let malformed_json = run_checksec_with_args(&malformed, &["--json"]);
+    assert!(malformed_json.contains("\"pac\": \"Invalid\""));
+    assert!(malformed_json.contains("\"bti\": \"Invalid\""));
+
+    // 4. Two distinct GNU property notes in one segment intersect via bitwise AND (3 & 1 = 1)
+    let mut combined_notes = build_gnu_property_note(0xc000_0000, &3u32.to_le_bytes());
+    combined_notes.extend_from_slice(&build_gnu_property_note(0xc000_0000, &1u32.to_le_bytes()));
+    let intersected = write_elf64_with_gnu_property_layout(
+        "aarch64-intersected-prop.bin",
+        183,
+        &combined_notes,
+        GnuPropertyLayout::OnlyPtGnuProperty,
+    );
+    let intersected_report = checksec_report(&intersected);
+    assert_eq!(intersected_report.get("BTI").unwrap(), "Marked");
+    assert_eq!(intersected_report.get("PAC").unwrap(), "Cleared");
+}
+
+#[test]
+fn recursive_batch_scan_continues_past_corrupted_elf_and_reports_valid_entries() {
+    let scan_root = repo_root()
+        .join("target")
+        .join("checksec-fixtures")
+        .join(format!("resilient-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scan_root);
+    std::fs::create_dir_all(&scan_root).unwrap();
+
+    let valid_bin = build_fixture("resilient-valid", &["-O2", "-fPIE", "-pie"]);
+    std::fs::copy(&valid_bin, scan_root.join("good_elf")).unwrap();
+    // Truncated file with valid ELF magic so has_elf_magic() selects it and analyze() fails.
+    std::fs::write(
+        scan_root.join("broken_elf"),
+        [0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00],
+    )
+    .unwrap();
+    std::fs::write(scan_root.join("notes.txt"), b"plain text").unwrap();
+
+    let syscage = env!("CARGO_BIN_EXE_syscage");
+    let output = Command::new(syscage)
+        .args(["checksec", "-r", "--json"])
+        .arg(&scan_root)
+        .output()
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&scan_root);
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.trim_start().starts_with('['));
+    assert!(stdout.trim_end().ends_with(']'));
+    assert!(stdout.contains("good_elf"));
+    assert!(!stdout.contains("broken_elf"));
+    assert!(stderr.contains("broken_elf"));
 }
 
 #[test]

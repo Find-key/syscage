@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::json_escape;
 
-use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
+use super::model::{ChecksecReport, FeatureMarkerStatus, PieStatus, RelroStatus, Status};
 
 const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
@@ -25,28 +25,28 @@ pub(crate) fn format_report(report: &ChecksecReport, use_color: bool) -> String 
         &mut output,
         "{:<14} {}",
         "SHSTK:",
-        colorize_hardening(&report.shstk, use_color)
+        colorize_feature_marker(&report.shstk, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "IBT:",
-        colorize_hardening(&report.ibt, use_color)
+        colorize_feature_marker(&report.ibt, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "PAC:",
-        colorize_hardening(&report.pac, use_color)
+        colorize_feature_marker(&report.pac, use_color)
     )
     .unwrap();
     writeln!(
         &mut output,
         "{:<14} {}",
         "BTI:",
-        colorize_hardening(&report.bti, use_color)
+        colorize_feature_marker(&report.bti, use_color)
     )
     .unwrap();
     writeln!(
@@ -175,6 +175,17 @@ fn colorize_hardening(status: &Status, use_color: bool) -> String {
     }
 }
 
+fn colorize_feature_marker(status: &FeatureMarkerStatus, use_color: bool) -> String {
+    match status {
+        FeatureMarkerStatus::Marked => colorize(status.as_str().to_string(), GREEN, use_color),
+        FeatureMarkerStatus::Cleared => colorize(status.as_str().to_string(), RED, use_color),
+        FeatureMarkerStatus::NotDeclared | FeatureMarkerStatus::Invalid => {
+            colorize(status.as_str().to_string(), YELLOW, use_color)
+        }
+        FeatureMarkerStatus::NotApplicable => status.as_str().to_string(),
+    }
+}
+
 fn colorize_risk(status: &Status, use_color: bool) -> String {
     match status {
         Status::Enabled => colorize(status.as_str().to_string(), RED, use_color),
@@ -218,7 +229,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{format_report, format_report_json};
-    use crate::checksec::model::{ChecksecReport, PieStatus, RelroStatus, Status};
+    use crate::checksec::model::{
+        ChecksecReport, FeatureMarkerStatus, PieStatus, RelroStatus, Status,
+    };
     use crate::strip_ansi;
 
     #[test]
@@ -227,10 +240,10 @@ mod tests {
             path: PathBuf::from("/tmp/demo"),
             arch: "amd64-64-little".to_string(),
             relro: RelroStatus::Full,
-            shstk: Status::Enabled,
-            ibt: Status::Enabled,
-            pac: Status::Unknown,
-            bti: Status::Unknown,
+            shstk: FeatureMarkerStatus::Marked,
+            ibt: FeatureMarkerStatus::Cleared,
+            pac: FeatureMarkerStatus::NotApplicable,
+            bti: FeatureMarkerStatus::Invalid,
             canary: Status::Enabled,
             nx: Status::Enabled,
             pie: PieStatus::Enabled,
@@ -245,13 +258,19 @@ mod tests {
         let output = format_report(&report, true);
         let plain = strip_ansi(&output);
         assert!(output.contains("\x1b[32mFull RELRO\x1b[0m"));
+        assert!(output.contains("SHSTK:         \x1b[32mMarked\x1b[0m"));
+        assert!(output.contains("IBT:           \x1b[31mCleared\x1b[0m"));
+        assert!(output.contains("PAC:           N/A\n"));
+        assert!(output.contains("BTI:           \x1b[33mInvalid\x1b[0m"));
         assert!(plain.contains("File: /tmp/demo"));
         assert!(plain.contains("amd64-64-little"));
         assert!(plain.contains("Full RELRO"));
-        assert!(plain.contains("SHSTK:"));
-        assert!(plain.contains("IBT:"));
-        assert!(plain.contains("PAC:"));
-        assert!(plain.contains("BTI:"));
+
+        let json = format_report_json(&report);
+        assert!(json.contains("\"shstk\": \"Marked\""));
+        assert!(json.contains("\"ibt\": \"Cleared\""));
+        assert!(json.contains("\"pac\": \"N/A\""));
+        assert!(json.contains("\"bti\": \"Invalid\""));
 
         let no_color = format_report(&report, false);
         assert!(!no_color.contains('\x1b'));
@@ -264,10 +283,10 @@ mod tests {
             path: PathBuf::from("/tmp/demo"),
             arch: "amd64-64-little".to_string(),
             relro: RelroStatus::None,
-            shstk: Status::Disabled,
-            ibt: Status::Disabled,
-            pac: Status::Unknown,
-            bti: Status::Unknown,
+            shstk: FeatureMarkerStatus::NotDeclared,
+            ibt: FeatureMarkerStatus::NotDeclared,
+            pac: FeatureMarkerStatus::NotApplicable,
+            bti: FeatureMarkerStatus::NotApplicable,
             canary: Status::Disabled,
             nx: Status::Disabled,
             pie: PieStatus::Disabled,
@@ -279,10 +298,13 @@ mod tests {
             pie_base: Some(0x400000),
         };
 
-        let plain = strip_ansi(&format_report(&report, true));
+        let colored = format_report(&report, true);
+        assert!(colored.contains("SHSTK:         \x1b[33mNot Declared\x1b[0m"));
+        let plain = strip_ansi(&colored);
         assert!(plain.contains("PIE:           Disabled (base 0x400000)"));
 
         let json = format_report_json(&report);
+        assert!(json.contains("\"shstk\": \"Not Declared\""));
         assert!(json.contains("\"pie\": \"Disabled\""));
         assert!(json.contains("\"pie_base\": \"0x400000\""));
     }
@@ -293,10 +315,10 @@ mod tests {
             path: PathBuf::from("/tmp/risky\"quoted\\path"),
             arch: "amd64-64-little".to_string(),
             relro: RelroStatus::Full,
-            shstk: Status::Enabled,
-            ibt: Status::Enabled,
-            pac: Status::Enabled,
-            bti: Status::Enabled,
+            shstk: FeatureMarkerStatus::Marked,
+            ibt: FeatureMarkerStatus::Marked,
+            pac: FeatureMarkerStatus::Marked,
+            bti: FeatureMarkerStatus::Marked,
             canary: Status::Enabled,
             nx: Status::Enabled,
             pie: PieStatus::Dso,

@@ -526,6 +526,25 @@ fn resume_syscall(pid: Pid, signal: Option<Signal>) -> Result<()> {
     }
 }
 
+fn write_all_retry(fd: libc::c_int, buf: &[u8]) -> bool {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let rc = unsafe { libc::write(fd, buf[written..].as_ptr().cast(), buf.len() - written) };
+        if rc > 0 {
+            written += rc as usize;
+        } else if rc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            return false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn try_open_pidfd(pid: Pid) -> Option<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0 as libc::c_uint) };
     if fd >= 0 {
@@ -622,10 +641,12 @@ impl TimeoutWatchdog {
                     .wait_timeout_while(guard, Duration::from_secs(secs), |finished| !*finished)
                     .unwrap();
                 if !*guard {
-                    timed_out.store(true, Ordering::SeqCst);
                     if let Ok(pids) = tracked_pids.lock() {
-                        for (&pid, pidfd) in pids.iter() {
-                            send_sigkill_via_pidfd_or_pid(pid, pidfd.as_ref());
+                        if !pids.is_empty() {
+                            timed_out.store(true, Ordering::SeqCst);
+                            for (&pid, pidfd) in pids.iter() {
+                                send_sigkill_via_pidfd_or_pid(pid, pidfd.as_ref());
+                            }
                         }
                     }
                 }
@@ -888,12 +909,11 @@ fn trace_child(
         return Err(err).context("failed to seize child with ptrace");
     }
 
-    let signal_byte = [1u8];
-    let write_rc = unsafe { libc::write(ready_write_fd, signal_byte.as_ptr().cast(), 1) };
+    let signal_ok = write_all_retry(ready_write_fd, &[1u8]);
     unsafe {
         libc::close(ready_write_fd);
     }
-    if write_rc != 1 {
+    if !signal_ok {
         kill_and_reap_single(root_pid);
         bail!("failed to signal tracee startup pipe");
     }
@@ -928,8 +948,10 @@ fn trace_child(
             }
             WaitStatus::Stopped(pid, sig) => {
                 if let Err(err) = ptrace::cont(pid, sig) {
-                    kill_and_reap_single(root_pid);
-                    return Err(err).context("failed to forward signal during startup");
+                    if err != Errno::ESRCH {
+                        kill_and_reap_single(root_pid);
+                        return Err(err).context("failed to forward signal during startup");
+                    }
                 }
             }
             WaitStatus::Exited(_, status) => {
@@ -1616,5 +1638,18 @@ mod tests {
         let tracked = watchdog.tracked_pids.lock().unwrap();
         assert!(tracked.contains_key(&leader));
         assert!(!tracked.contains_key(&worker));
+    }
+
+    #[test]
+    fn watchdog_does_not_flag_timeout_after_all_tracees_are_untracked() {
+        use super::TimeoutWatchdog;
+        use nix::unistd::Pid;
+
+        let pid = Pid::from_raw(999_999);
+        let mut watchdog = TimeoutWatchdog::start(pid, Some(1));
+        watchdog.untrack(pid);
+        std::thread::sleep(std::time::Duration::from_millis(1150));
+        watchdog.stop_in_place();
+        assert!(!watchdog.is_timed_out());
     }
 }

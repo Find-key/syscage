@@ -6,7 +6,7 @@ use goblin::elf::program_header;
 use goblin::elf::section_header;
 use goblin::elf::Elf;
 use goblin::Object;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -220,7 +220,7 @@ struct GnuPropertyScanState {
     features: Option<u32>,
     gnu_prop_malformed: bool,
     other_note_malformed: bool,
-    seen_regions: HashSet<(u64, u64, u64)>,
+    seen_regions: HashMap<(u64, u64, u64), bool>,
     seen_notes: HashSet<(usize, usize)>,
 }
 
@@ -233,7 +233,7 @@ impl GnuPropertyScanState {
             features: None,
             gnu_prop_malformed: false,
             other_note_malformed: false,
-            seen_regions: HashSet::new(),
+            seen_regions: HashMap::new(),
             seen_notes: HashSet::new(),
         }
     }
@@ -254,33 +254,39 @@ impl GnuPropertyScanState {
         raw_align: u64,
         dedicated_gnu_property: bool,
     ) {
-        if !self
-            .seen_regions
-            .insert((region_offset, region_size, raw_align))
-        {
+        let key = (region_offset, region_size, raw_align);
+        if let Some(&was_malformed) = self.seen_regions.get(&key) {
+            if was_malformed && dedicated_gnu_property {
+                self.gnu_prop_malformed = true;
+            }
             return;
         }
 
         let (Ok(start), Ok(size)) = (usize::try_from(region_offset), usize::try_from(region_size))
         else {
+            self.seen_regions.insert(key, true);
             self.mark_region_malformed(dedicated_gnu_property);
             return;
         };
         let Some(end) = start.checked_add(size) else {
+            self.seen_regions.insert(key, true);
             self.mark_region_malformed(dedicated_gnu_property);
             return;
         };
         if end > data.len() {
+            self.seen_regions.insert(key, true);
             self.mark_region_malformed(dedicated_gnu_property);
             return;
         }
         if size == 0 {
+            self.seen_regions.insert(key, false);
             return;
         }
 
         let Some(note_align) =
             resolve_note_alignment(raw_align, self.is_64, dedicated_gnu_property)
         else {
+            self.seen_regions.insert(key, true);
             self.mark_region_malformed(dedicated_gnu_property);
             return;
         };
@@ -288,15 +294,16 @@ impl GnuPropertyScanState {
         let region = &data[start..end];
         let prop_align = if self.is_64 { 8 } else { 4 };
         let mut pos = 0usize;
+        let mut region_malformed = false;
 
         while pos < region.len() {
             let note_abs_start = start + pos;
             let Some(hdr_end) = pos.checked_add(12) else {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             };
             if hdr_end > region.len() {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             }
 
@@ -305,30 +312,30 @@ impl GnuPropertyScanState {
             let n_type = read_u32(&region[pos + 8..hdr_end], self.little_endian);
 
             let Some(name_end) = hdr_end.checked_add(namesz) else {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             };
             if name_end > region.len() {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             }
             let name_bytes = &region[hdr_end..name_end];
 
             let Some(desc_start) = align_up(name_end, note_align) else {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             };
             if desc_start > region.len() {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             }
 
             let Some(desc_end) = desc_start.checked_add(descsz) else {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             };
             if desc_end > region.len() {
-                self.mark_region_malformed(dedicated_gnu_property);
+                region_malformed = true;
                 break;
             }
 
@@ -336,11 +343,11 @@ impl GnuPropertyScanState {
                 region.len()
             } else {
                 let Some(aligned) = align_up(desc_end, note_align) else {
-                    self.mark_region_malformed(dedicated_gnu_property);
+                    region_malformed = true;
                     break;
                 };
                 if aligned > region.len() {
-                    self.mark_region_malformed(dedicated_gnu_property);
+                    region_malformed = true;
                     break;
                 }
                 aligned
@@ -355,6 +362,11 @@ impl GnuPropertyScanState {
             }
 
             pos = next_pos;
+        }
+
+        self.seen_regions.insert(key, region_malformed);
+        if region_malformed {
+            self.mark_region_malformed(dedicated_gnu_property);
         }
     }
 
@@ -633,7 +645,7 @@ fn detect_runpath(elf: &Elf<'_>) -> Status {
 }
 
 fn detect_stripped(elf: &Elf<'_>) -> Status {
-    if elf.syms.is_empty() {
+    if has_no_static_symbols(elf) {
         Status::Enabled
     } else {
         Status::Disabled
@@ -701,7 +713,9 @@ fn is_fortify_chk_symbol(name: &str) -> bool {
 mod tests {
     use goblin::elf::header;
 
-    use super::describe_arch;
+    use super::{
+        describe_arch, GnuPropertyLookup, GnuPropertyScanState, GNU_PROPERTY_AARCH64_FEATURE_1_AND,
+    };
 
     #[test]
     fn architecture_string_uses_pwntools_style() {
@@ -709,5 +723,29 @@ mod tests {
             describe_arch(header::EM_X86_64, true, true),
             "amd64-64-little"
         );
+    }
+
+    #[test]
+    fn malformed_shared_region_propagates_when_referenced_as_gnu_property() {
+        // Region 0..32: valid AArch64 GNU property note (BTI | PAC = 3).
+        let mut data = Vec::new();
+        data.extend_from_slice(&4u32.to_le_bytes()); // n_namesz
+        data.extend_from_slice(&16u32.to_le_bytes()); // n_descsz
+        data.extend_from_slice(&5u32.to_le_bytes()); // NT_GNU_PROPERTY_TYPE_0
+        data.extend_from_slice(b"GNU\0");
+        data.extend_from_slice(&GNU_PROPERTY_AARCH64_FEATURE_1_AND.to_le_bytes());
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        // Region 32..36: truncated 4-byte note.
+        data.extend_from_slice(&[1, 2, 3, 4]);
+
+        let mut state = GnuPropertyScanState::new(GNU_PROPERTY_AARCH64_FEATURE_1_AND, true, true);
+        state.scan_region(&data, 0, 32, 8, true);
+        // First scanned as generic PT_NOTE, then referenced as dedicated .note.gnu.property.
+        state.scan_region(&data, 32, 4, 8, false);
+        state.scan_region(&data, 32, 4, 8, true);
+
+        assert_eq!(state.finish(), GnuPropertyLookup::Malformed);
     }
 }

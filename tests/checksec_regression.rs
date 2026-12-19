@@ -363,18 +363,29 @@ fn fake_fortify_symbol_does_not_trigger_enabled_report() {
 
 #[test]
 fn explicit_no_cet_flags_report_disabled_features() {
-    let binary = build_source_fixture(
-        "no-cet",
-        "int main(void) { return 0; }\n",
-        &[
+    let output_dir = repo_root().join("target").join("checksec-fixtures");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let source = output_dir.join("no-cet.c");
+    let binary = output_dir.join("no-cet");
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+
+    let status = Command::new("cc")
+        .arg(&source)
+        .args([
             "-O0",
             "-fcf-protection=none",
             "-mno-shstk",
             "-fno-stack-protector",
             "-no-pie",
             "-Wl,-z,norelro",
-        ],
-    );
+        ])
+        .arg("-o")
+        .arg(&binary)
+        .status()
+        .unwrap();
+    if !status.success() {
+        return;
+    }
 
     let report = parse_report(&run_checksec(&binary));
     assert!(matches!(

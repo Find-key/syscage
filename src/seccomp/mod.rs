@@ -835,6 +835,13 @@ fn handle_pending_exit(
     }
 }
 
+fn get_event_pid(tid: Pid) -> Option<Pid> {
+    let raw = ptrace::getevent(tid).ok()?;
+    #[allow(clippy::useless_conversion)]
+    let pid = i32::try_from(raw).ok()?;
+    (pid > 0).then_some(Pid::from_raw(pid))
+}
+
 fn cleanup_exec_state(
     tid: Pid,
     former_tid: Option<Pid>,
@@ -1045,9 +1052,7 @@ fn trace_child(
                 started_tracees.insert(tid);
                 watchdog.track(tid);
                 if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 {
-                    let former_tid = ptrace::getevent(tid)
-                        .ok()
-                        .map(|raw| Pid::from_raw(raw as i32));
+                    let former_tid = get_event_pid(tid);
                     cleanup_exec_state(
                         tid,
                         former_tid,
@@ -1062,12 +1067,9 @@ fn trace_child(
                     || event == ptrace::Event::PTRACE_EVENT_VFORK as i32
                     || event == ptrace::Event::PTRACE_EVENT_CLONE as i32
                 {
-                    if let Ok(raw_child_tid) = ptrace::getevent(tid) {
-                        let child_tid = Pid::from_raw(raw_child_tid as i32);
-                        if child_tid.as_raw() > 0 {
-                            started_tracees.insert(child_tid);
-                            watchdog.track(child_tid);
-                        }
+                    if let Some(child_tid) = get_event_pid(tid) {
+                        started_tracees.insert(child_tid);
+                        watchdog.track(child_tid);
                     }
                     if let Err(err) = resume_syscall(tid, None) {
                         break Err(err);
@@ -1217,7 +1219,10 @@ mod tests {
     #[test]
     fn filter_program_header_reads_only_len_and_pointer_bytes() {
         let len = 1u16;
+        #[cfg(target_pointer_width = "64")]
         let filter_ptr = 0x1122_3344_5566_7788usize;
+        #[cfg(target_pointer_width = "32")]
+        let filter_ptr = 0x1122_3344usize;
         let mut bytes = vec![0x41u8; std::mem::size_of::<libc::sock_fprog>()];
 
         let len_offset = std::mem::offset_of!(libc::sock_fprog, len);

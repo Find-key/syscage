@@ -118,9 +118,11 @@ pub(crate) fn read_filter_program(
         .context("seccomp program size overflowed usize")?;
     let bytes = read_child_bytes(pid, header.filter_ptr, byte_len)?;
 
-    let (chunks, remainder) = bytes.as_chunks::<{ size_of::<libc::sock_filter>() }>();
-    debug_assert!(remainder.is_empty());
-    Ok(chunks.iter().copied().map(SockFilter::from_bytes).collect())
+    let chunks = bytes.chunks_exact(size_of::<libc::sock_filter>());
+    debug_assert!(chunks.remainder().is_empty());
+    Ok(chunks
+        .map(|chunk| SockFilter::from_bytes(chunk.try_into().unwrap()))
+        .collect())
 }
 
 #[cfg(test)]

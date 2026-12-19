@@ -22,14 +22,20 @@ int main(void) {
         return 1;
     }
 
-    uint64_t dirty_op = (0xdeadbeefULL << 32) | (uint64_t)SECCOMP_SET_MODE_FILTER;
-    uint64_t dirty_flags = (0xcafebabeULL << 32) | (uint64_t)SECCOMP_FILTER_FLAG_LOG;
+#if UINTPTR_MAX > 0xffffffffu
+    unsigned long dirty_op = (0xdeadbeefUL << 32) | (unsigned long)SECCOMP_SET_MODE_FILTER;
+    unsigned long dirty_flags = (0xcafebabeUL << 32) | (unsigned long)SECCOMP_FILTER_FLAG_LOG;
+    unsigned long dirty_prctl_opt = (0x12345678UL << 32) | (unsigned long)PR_SET_SECCOMP;
+#else
+    unsigned long dirty_op = (unsigned long)SECCOMP_SET_MODE_FILTER;
+    unsigned long dirty_flags = (unsigned long)SECCOMP_FILTER_FLAG_LOG;
+    unsigned long dirty_prctl_opt = (unsigned long)PR_SET_SECCOMP;
+#endif
     if (syscall(SYS_seccomp, dirty_op, dirty_flags, &prog) != 0) {
         perror("seccomp(dirty upper32)");
         return 2;
     }
 
-    uint64_t dirty_prctl_opt = (0x12345678ULL << 32) | (uint64_t)PR_SET_SECCOMP;
     if (syscall(SYS_prctl, dirty_prctl_opt, (unsigned long)SECCOMP_MODE_FILTER, &prog, 0, 0) != 0) {
         perror("prctl(dirty upper32)");
         return 3;

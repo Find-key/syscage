@@ -34,6 +34,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
+        env:
+          SYSCAGE_REQUIRE_PTRACE: "1"
         run: cargo test
 
       - name: Build release binary

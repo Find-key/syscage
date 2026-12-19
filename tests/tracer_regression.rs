@@ -126,9 +126,60 @@ fn ptrace_is_permitted() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PtraceGate {
+    Run,
+    Skip,
+    Fail,
+}
+
+fn ptrace_required_by_env() -> bool {
+    std::env::var("SYSCAGE_REQUIRE_PTRACE")
+        .map(|v| {
+            let trimmed = v.trim();
+            matches!(trimmed, "1" | "true" | "TRUE" | "yes" | "YES")
+        })
+        .unwrap_or(false)
+}
+
+fn decide_ptrace_gate(permitted: bool, required: bool) -> PtraceGate {
+    if permitted {
+        PtraceGate::Run
+    } else if required {
+        PtraceGate::Fail
+    } else {
+        PtraceGate::Skip
+    }
+}
+
+fn require_ptrace_or_skip(test_name: &str) -> bool {
+    let permitted = ptrace_is_permitted();
+    let required = ptrace_required_by_env();
+    match decide_ptrace_gate(permitted, required) {
+        PtraceGate::Run => true,
+        PtraceGate::Skip => {
+            eprintln!(
+                "[syscage:skip] {test_name}: ptrace(PTRACE_SEIZE) is not permitted in this environment"
+            );
+            false
+        }
+        PtraceGate::Fail => panic!(
+            "SYSCAGE_REQUIRE_PTRACE is enabled, but ptrace(PTRACE_SEIZE) is not permitted (test: {test_name}); check SYS_PTRACE capability or kernel.yama.ptrace_scope"
+        ),
+    }
+}
+
+#[test]
+fn ptrace_gate_enforces_required_mode_and_reports_skips() {
+    assert_eq!(decide_ptrace_gate(true, false), PtraceGate::Run);
+    assert_eq!(decide_ptrace_gate(true, true), PtraceGate::Run);
+    assert_eq!(decide_ptrace_gate(false, false), PtraceGate::Skip);
+    assert_eq!(decide_ptrace_gate(false, true), PtraceGate::Fail);
+}
+
 #[test]
 fn argv0_is_preserved_for_tracee() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("argv0_is_preserved_for_tracee") {
         return;
     }
     let fixture = build_fixture("argv_probe");
@@ -141,7 +192,7 @@ fn argv0_is_preserved_for_tracee() {
 
 #[test]
 fn prctl_filter_is_detected() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("prctl_filter_is_detected") {
         return;
     }
     let fixture = build_fixture("seccomp_prctl_allow");
@@ -155,7 +206,7 @@ fn prctl_filter_is_detected() {
 
 #[test]
 fn seccomp_flags_are_reported() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("seccomp_flags_are_reported") {
         return;
     }
     let fixture = build_fixture("seccomp_tsync_allow");
@@ -167,7 +218,7 @@ fn seccomp_flags_are_reported() {
 
 #[test]
 fn poisoned_padding_does_not_break_program_length_parsing() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("poisoned_padding_does_not_break_program_length_parsing") {
         return;
     }
     let fixture = build_fixture("seccomp_padding_poison");
@@ -180,7 +231,7 @@ fn poisoned_padding_does_not_break_program_length_parsing() {
 
 #[test]
 fn jset_and_errno_are_decoded() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("jset_and_errno_are_decoded") {
         return;
     }
     let fixture = build_fixture("seccomp_jset_errno");
@@ -193,7 +244,7 @@ fn jset_and_errno_are_decoded() {
 
 #[test]
 fn rejected_seccomp_filter_reports_failure_status() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("rejected_seccomp_filter_reports_failure_status") {
         return;
     }
     let fixture = build_fixture("seccomp_invalid_filter");
@@ -206,7 +257,7 @@ fn rejected_seccomp_filter_reports_failure_status() {
 
 #[test]
 fn forked_child_seccomp_filter_is_detected() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("forked_child_seccomp_filter_is_detected") {
         return;
     }
     let fixture = build_fixture("seccomp_fork_child");
@@ -220,7 +271,7 @@ fn forked_child_seccomp_filter_is_detected() {
 
 #[test]
 fn thread_seccomp_filter_is_detected() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("thread_seccomp_filter_is_detected") {
         return;
     }
     let fixture = build_fixture_with_flags("seccomp_thread", &["-pthread"]);
@@ -234,7 +285,7 @@ fn thread_seccomp_filter_is_detected() {
 
 #[test]
 fn strict_mode_seccomp_is_detected() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("strict_mode_seccomp_is_detected") {
         return;
     }
     let fixture = build_fixture("seccomp_strict");
@@ -247,7 +298,7 @@ fn strict_mode_seccomp_is_detected() {
 
 #[test]
 fn checkbox_stops_after_filter_by_default_and_supports_keep_running() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("checkbox_stops_after_filter_by_default_and_supports_keep_running") {
         return;
     }
     let fixture = build_fixture("seccomp_prctl_allow");
@@ -267,7 +318,7 @@ fn checkbox_stops_after_filter_by_default_and_supports_keep_running() {
 
 #[test]
 fn multi_filter_program_captures_all_filters_with_keep_running() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("multi_filter_program_captures_all_filters_with_keep_running") {
         return;
     }
     let fixture = build_fixture("seccomp_multi_filter");
@@ -296,7 +347,7 @@ fn multi_filter_program_captures_all_filters_with_keep_running() {
 
 #[test]
 fn seccomp_syscall_strict_mode_is_detected() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("seccomp_syscall_strict_mode_is_detected") {
         return;
     }
     let fixture = build_fixture("seccomp_syscall_strict");
@@ -309,7 +360,7 @@ fn seccomp_syscall_strict_mode_is_detected() {
 
 #[test]
 fn complex_bpf_program_is_disassembled_accurately() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("complex_bpf_program_is_disassembled_accurately") {
         return;
     }
     let fixture = build_fixture("seccomp_complex_bpf");
@@ -326,7 +377,7 @@ fn complex_bpf_program_is_disassembled_accurately() {
 
 #[test]
 fn checkbox_color_controls_ansi_output() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("checkbox_color_controls_ansi_output") {
         return;
     }
     let fixture = build_fixture("seccomp_prctl_allow");
@@ -347,7 +398,9 @@ fn checkbox_color_controls_ansi_output() {
 
 #[test]
 fn checkbox_json_outputs_structured_events_without_tracee_stdout_noise() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip(
+        "checkbox_json_outputs_structured_events_without_tracee_stdout_noise",
+    ) {
         return;
     }
     let fixture = build_fixture("seccomp_prctl_allow");
@@ -365,7 +418,7 @@ fn checkbox_json_outputs_structured_events_without_tracee_stdout_noise() {
 
 #[test]
 fn checkbox_timeout_aborts_hanging_tracee() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("checkbox_timeout_aborts_hanging_tracee") {
         return;
     }
     let fixture = build_fixture("seccomp_sleep_hang");
@@ -375,7 +428,7 @@ fn checkbox_timeout_aborts_hanging_tracee() {
 
 #[test]
 fn checkbox_missing_binary_reports_errno() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("checkbox_missing_binary_reports_errno") {
         return;
     }
     let missing = repo_root().join("target").join("definitely-missing-binary");
@@ -385,7 +438,9 @@ fn checkbox_missing_binary_reports_errno() {
 
 #[test]
 fn tsync_conflict_is_reported_as_failed_with_tid_and_subsequent_retry_succeeds() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip(
+        "tsync_conflict_is_reported_as_failed_with_tid_and_subsequent_retry_succeeds",
+    ) {
         return;
     }
     let fixture = build_fixture_with_flags("seccomp_tsync_fail", &["-pthread"]);
@@ -418,7 +473,7 @@ fn tsync_conflict_is_reported_as_failed_with_tid_and_subsequent_retry_succeeds()
 
 #[test]
 fn seccomp_and_prctl_dirty_upper32_bits_are_still_detected() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("seccomp_and_prctl_dirty_upper32_bits_are_still_detected") {
         return;
     }
     let fixture = build_fixture("seccomp_dirty_upper32");
@@ -437,7 +492,7 @@ fn seccomp_and_prctl_dirty_upper32_bits_are_still_detected() {
 
 #[test]
 fn non_main_thread_exec_cleans_former_tid_and_traces_new_image() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("non_main_thread_exec_cleans_former_tid_and_traces_new_image") {
         return;
     }
     let fixture = build_fixture_with_flags("seccomp_thread_exec", &["-pthread"]);
@@ -453,7 +508,7 @@ fn non_main_thread_exec_cleans_former_tid_and_traces_new_image() {
 
 #[test]
 fn group_stop_waits_for_sigcont_before_resuming_tracee() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("group_stop_waits_for_sigcont_before_resuming_tracee") {
         return;
     }
     let fixture = build_fixture("seccomp_group_stop");
@@ -478,7 +533,7 @@ fn group_stop_waits_for_sigcont_before_resuming_tracee() {
 
 #[test]
 fn signal_killed_tracee_cleans_up_and_reports_signal() {
-    if !ptrace_is_permitted() {
+    if !require_ptrace_or_skip("signal_killed_tracee_cleans_up_and_reports_signal") {
         return;
     }
     let fixture = build_fixture("seccomp_signal_exit");

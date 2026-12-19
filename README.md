@@ -25,7 +25,7 @@ chmod +x syscage
 
 ### 方式二：从源码安装
 
-需要已安装 Rust 工具链（`cargo`）：
+需要已安装 Rust 1.77+ 工具链（`cargo`）：
 
 ```sh
 git clone https://github.com/Find-key/syscage.git
@@ -155,7 +155,7 @@ Stopping tracee after filter installation
 
 1. **隔离分析不可信样本**：`checkbox` 会真实运行目标程序（默认在首个 seccomp 规则确认生效后终止已跟踪任务，支持 `--timeout <秒>`（`>= 1`）超时控制与退出清理；如需捕获多层叠加规则可加 `--keep-running`）。分析来源不明或对抗性样本（含多线程修改内存等 TOCTOU 场景）时，仍务必在虚拟机或隔离容器中进行。
 2. **仅支持 Linux（>= 5.3）**：`checkbox` 依赖 `ptrace`（`PTRACE_SEIZE` / `PTRACE_GET_SYSCALL_INFO`）。在容器或受限环境中，可能需要开启 `SYS_PTRACE` 权限或检查 `kernel.yama.ptrace_scope` 设置。
-3. **文件格式与大小限制**：`checksec` 仅处理常规 Linux ELF 文件（以非阻塞方式打开并拒绝 FIFO/目录等特殊文件，单文件读取上限 512 MiB），不会执行目标文件。
+3. **文件格式与大小限制**：`checksec` 仅处理常规 Linux ELF 文件（以非阻塞方式打开并拒绝 FIFO/目录等特殊文件，单文件读取上限为 512 MiB，该上限约束单次文件读取而非整体进程内存上限），不会执行目标文件。
 
 ---
 

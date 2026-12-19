@@ -3,10 +3,13 @@ use goblin::elf::dynamic;
 use goblin::elf::header;
 use goblin::elf::note;
 use goblin::elf::program_header;
+use goblin::elf::section_header;
 use goblin::elf::Elf;
 use goblin::Object;
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use super::model::{ChecksecReport, PieStatus, RelroStatus, Status};
@@ -15,8 +18,22 @@ const MAX_ELF_FILE_SIZE: u64 = 512 * 1024 * 1024;
 const GNU_PROPERTY_AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
 const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GnuPropertyLookup {
+    Found(u32),
+    NotDeclared,
+    Malformed,
+}
+
+fn open_nonblocking(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
 pub(crate) fn has_elf_magic(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = open_nonblocking(path) else {
         return false;
     };
     let Ok(metadata) = file.metadata() else {
@@ -31,7 +48,8 @@ pub(crate) fn has_elf_magic(path: &Path) -> bool {
 
 pub(crate) fn analyze(path: impl AsRef<Path>) -> Result<ChecksecReport> {
     let path = path.as_ref().to_path_buf();
-    let file = File::open(&path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file =
+        open_nonblocking(&path).with_context(|| format!("failed to open {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("failed to inspect {}", path.display()))?;
@@ -128,17 +146,36 @@ fn detect_relro(elf: &Elf<'_>) -> RelroStatus {
     }
 }
 
-fn is_static_stripped(elf: &Elf<'_>) -> bool {
-    elf.dynamic.is_none() && elf.dynsyms.is_empty() && elf.syms.is_empty()
+fn has_no_dynamic_symbols(elf: &Elf<'_>) -> bool {
+    !elf.dynsyms.iter().any(|sym| sym.st_name != 0)
+}
+
+fn has_no_static_symbols(elf: &Elf<'_>) -> bool {
+    !elf.syms.iter().any(|sym| sym.st_name != 0)
+}
+
+fn has_no_symbols(elf: &Elf<'_>) -> bool {
+    has_no_dynamic_symbols(elf) && has_no_static_symbols(elf)
+}
+
+fn is_statically_linked(elf: &Elf<'_>) -> bool {
+    if elf.dynamic.is_none() {
+        return true;
+    }
+    let has_interp = elf
+        .program_headers
+        .iter()
+        .any(|ph| ph.p_type == program_header::PT_INTERP);
+    !has_interp && elf.libraries.is_empty() && has_no_dynamic_symbols(elf)
 }
 
 fn detect_canary(elf: &Elf<'_>) -> Status {
-    if is_static_stripped(elf) {
+    if has_no_symbols(elf) {
         return Status::Unknown;
     }
 
     let has_canary = referenced_dyn_symbol_names(elf).any(is_canary_symbol)
-        || (elf.dynamic.is_none() && defined_symbol_names(elf).any(is_canary_symbol))
+        || (is_statically_linked(elf) && defined_symbol_names(elf).any(is_canary_symbol))
         || (defined_symbol_names(elf).any(|name| name == "__stack_chk_fail")
             && defined_symbol_names(elf).any(|name| name == "__stack_chk_fail_local"));
 
@@ -149,83 +186,271 @@ fn detect_canary(elf: &Elf<'_>) -> Status {
     }
 }
 
-fn collect_gnu_property_and_feature<'a>(
-    notes: impl Iterator<Item = goblin::error::Result<note::Note<'a>>>,
+fn align_up(value: usize, alignment: usize) -> Option<usize> {
+    debug_assert!(alignment == 4 || alignment == 8);
+    let rem = value % alignment;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(alignment - rem)
+    }
+}
+
+fn resolve_note_alignment(
+    raw_align: u64,
+    is_64: bool,
+    dedicated_gnu_property: bool,
+) -> Option<usize> {
+    match raw_align {
+        0 | 1 => Some(if dedicated_gnu_property && is_64 {
+            8
+        } else {
+            4
+        }),
+        4 => Some(4),
+        8 => Some(8),
+        _ => None,
+    }
+}
+
+struct GnuPropertyScanState {
     target_property: u32,
+    is_64: bool,
     little_endian: bool,
-    alignment: usize,
-    features: &mut Option<u32>,
-) {
-    for note_result in notes {
-        let Ok(note) = note_result else {
-            continue;
-        };
-        if note.name != "GNU" || note.n_type != note::NT_GNU_PROPERTY_TYPE_0 {
-            continue;
+    features: Option<u32>,
+    gnu_prop_malformed: bool,
+    other_note_malformed: bool,
+    seen_regions: HashSet<(u64, u64, u64)>,
+    seen_notes: HashSet<(usize, usize)>,
+}
+
+impl GnuPropertyScanState {
+    fn new(target_property: u32, is_64: bool, little_endian: bool) -> Self {
+        Self {
+            target_property,
+            is_64,
+            little_endian,
+            features: None,
+            gnu_prop_malformed: false,
+            other_note_malformed: false,
+            seen_regions: HashSet::new(),
+            seen_notes: HashSet::new(),
+        }
+    }
+
+    fn mark_region_malformed(&mut self, dedicated_gnu_property: bool) {
+        if dedicated_gnu_property {
+            self.gnu_prop_malformed = true;
+        } else {
+            self.other_note_malformed = true;
+        }
+    }
+
+    fn scan_region(
+        &mut self,
+        data: &[u8],
+        region_offset: u64,
+        region_size: u64,
+        raw_align: u64,
+        dedicated_gnu_property: bool,
+    ) {
+        if !self
+            .seen_regions
+            .insert((region_offset, region_size, raw_align))
+        {
+            return;
         }
 
-        let mut offset = 0usize;
-        while let Some(header_end) = offset.checked_add(8) {
-            if header_end > note.desc.len() {
+        let (Ok(start), Ok(size)) = (usize::try_from(region_offset), usize::try_from(region_size))
+        else {
+            self.mark_region_malformed(dedicated_gnu_property);
+            return;
+        };
+        let Some(end) = start.checked_add(size) else {
+            self.mark_region_malformed(dedicated_gnu_property);
+            return;
+        };
+        if end > data.len() {
+            self.mark_region_malformed(dedicated_gnu_property);
+            return;
+        }
+        if size == 0 {
+            return;
+        }
+
+        let Some(note_align) =
+            resolve_note_alignment(raw_align, self.is_64, dedicated_gnu_property)
+        else {
+            self.mark_region_malformed(dedicated_gnu_property);
+            return;
+        };
+
+        let region = &data[start..end];
+        let prop_align = if self.is_64 { 8 } else { 4 };
+        let mut pos = 0usize;
+
+        while pos < region.len() {
+            let note_abs_start = start + pos;
+            let Some(hdr_end) = pos.checked_add(12) else {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            };
+            if hdr_end > region.len() {
+                self.mark_region_malformed(dedicated_gnu_property);
                 break;
             }
-            let property_type = read_u32(&note.desc[offset..offset + 4], little_endian);
-            let data_size = read_u32(&note.desc[offset + 4..header_end], little_endian) as usize;
+
+            let namesz = read_u32(&region[pos..pos + 4], self.little_endian) as usize;
+            let descsz = read_u32(&region[pos + 4..pos + 8], self.little_endian) as usize;
+            let n_type = read_u32(&region[pos + 8..hdr_end], self.little_endian);
+
+            let Some(name_end) = hdr_end.checked_add(namesz) else {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            };
+            if name_end > region.len() {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            }
+            let name_bytes = &region[hdr_end..name_end];
+
+            let Some(desc_start) = align_up(name_end, note_align) else {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            };
+            if desc_start > region.len() {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            }
+
+            let Some(desc_end) = desc_start.checked_add(descsz) else {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            };
+            if desc_end > region.len() {
+                self.mark_region_malformed(dedicated_gnu_property);
+                break;
+            }
+
+            let next_pos = if desc_end == region.len() {
+                region.len()
+            } else {
+                let Some(aligned) = align_up(desc_end, note_align) else {
+                    self.mark_region_malformed(dedicated_gnu_property);
+                    break;
+                };
+                if aligned > region.len() {
+                    self.mark_region_malformed(dedicated_gnu_property);
+                    break;
+                }
+                aligned
+            };
+
+            if name_bytes == b"GNU\0" && n_type == note::NT_GNU_PROPERTY_TYPE_0 {
+                let note_abs_end = start + desc_end;
+                if self.seen_notes.insert((note_abs_start, note_abs_end)) {
+                    let desc = &region[desc_start..desc_end];
+                    self.parse_gnu_properties(desc, prop_align);
+                }
+            }
+
+            pos = next_pos;
+        }
+    }
+
+    fn parse_gnu_properties(&mut self, desc: &[u8], prop_align: usize) {
+        let mut offset = 0usize;
+        while offset < desc.len() {
+            let Some(header_end) = offset.checked_add(8) else {
+                self.gnu_prop_malformed = true;
+                break;
+            };
+            if header_end > desc.len() {
+                self.gnu_prop_malformed = true;
+                break;
+            }
+            let property_type = read_u32(&desc[offset..offset + 4], self.little_endian);
+            let data_size = read_u32(&desc[offset + 4..header_end], self.little_endian) as usize;
             offset = header_end;
 
             let Some(data_end) = offset.checked_add(data_size) else {
+                self.gnu_prop_malformed = true;
                 break;
             };
-            if data_end > note.desc.len() {
+            if data_end > desc.len() {
+                self.gnu_prop_malformed = true;
                 break;
             }
 
-            if property_type == target_property && data_size >= 4 {
-                let value = read_u32(&note.desc[offset..offset + 4], little_endian);
-                *features = Some(match *features {
+            if property_type == self.target_property {
+                if data_size != 4 {
+                    self.gnu_prop_malformed = true;
+                    break;
+                }
+                let value = read_u32(&desc[offset..offset + 4], self.little_endian);
+                self.features = Some(match self.features {
                     Some(current) => current & value,
                     None => value,
                 });
             }
 
-            offset = data_end;
-            let padding = offset % alignment;
-            if padding != 0 {
-                let Some(aligned) = offset.checked_add(alignment - padding) else {
+            if data_end == desc.len() {
+                offset = desc.len();
+            } else {
+                let Some(aligned) = align_up(data_end, prop_align) else {
+                    self.gnu_prop_malformed = true;
                     break;
                 };
+                if aligned > desc.len() {
+                    self.gnu_prop_malformed = true;
+                    break;
+                }
                 offset = aligned;
             }
         }
     }
+
+    fn finish(self) -> GnuPropertyLookup {
+        if self.gnu_prop_malformed {
+            GnuPropertyLookup::Malformed
+        } else if let Some(bits) = self.features {
+            GnuPropertyLookup::Found(bits)
+        } else if self.other_note_malformed {
+            GnuPropertyLookup::Malformed
+        } else {
+            GnuPropertyLookup::NotDeclared
+        }
+    }
 }
 
-fn read_gnu_property_and_feature(elf: &Elf<'_>, data: &[u8], target_property: u32) -> u32 {
-    let mut features = None;
-    let alignment = if elf.is_64 { 8 } else { 4 };
+fn read_gnu_property_and_feature(
+    elf: &Elf<'_>,
+    data: &[u8],
+    target_property: u32,
+) -> GnuPropertyLookup {
+    let mut state = GnuPropertyScanState::new(target_property, elf.is_64, elf.little_endian);
 
-    if let Some(notes) = elf.iter_note_headers(data) {
-        collect_gnu_property_and_feature(
-            notes,
-            target_property,
-            elf.little_endian,
-            alignment,
-            &mut features,
-        );
-    }
-    if features.is_none() {
-        if let Some(notes) = elf.iter_note_sections(data, Some(".note.gnu.property")) {
-            collect_gnu_property_and_feature(
-                notes,
-                target_property,
-                elf.little_endian,
-                alignment,
-                &mut features,
-            );
+    for ph in &elf.program_headers {
+        if ph.p_type == program_header::PT_GNU_PROPERTY {
+            state.scan_region(data, ph.p_offset, ph.p_filesz, ph.p_align, true);
         }
     }
 
-    features.unwrap_or(0)
+    for ph in &elf.program_headers {
+        if ph.p_type == program_header::PT_NOTE {
+            state.scan_region(data, ph.p_offset, ph.p_filesz, ph.p_align, false);
+        }
+    }
+
+    for sh in &elf.section_headers {
+        if sh.sh_type == section_header::SHT_NOTE
+            && elf.shdr_strtab.get_at(sh.sh_name) == Some(".note.gnu.property")
+        {
+            state.scan_region(data, sh.sh_offset, sh.sh_size, sh.sh_addralign, true);
+        }
+    }
+
+    state.finish()
 }
 
 fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
@@ -236,19 +461,23 @@ fn detect_x86_cet(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     const GNU_PROPERTY_X86_FEATURE_1_IBT: u32 = 1 << 0;
     const GNU_PROPERTY_X86_FEATURE_1_SHSTK: u32 = 1 << 1;
 
-    let feature_bits = read_gnu_property_and_feature(elf, data, GNU_PROPERTY_X86_FEATURE_1_AND);
-    let ibt = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_IBT != 0 {
-        Status::Enabled
-    } else {
-        Status::Disabled
-    };
-    let shstk = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_SHSTK != 0 {
-        Status::Enabled
-    } else {
-        Status::Disabled
-    };
-
-    (shstk, ibt)
+    match read_gnu_property_and_feature(elf, data, GNU_PROPERTY_X86_FEATURE_1_AND) {
+        GnuPropertyLookup::Found(feature_bits) => {
+            let ibt = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_IBT != 0 {
+                Status::Enabled
+            } else {
+                Status::Disabled
+            };
+            let shstk = if feature_bits & GNU_PROPERTY_X86_FEATURE_1_SHSTK != 0 {
+                Status::Enabled
+            } else {
+                Status::Disabled
+            };
+            (shstk, ibt)
+        }
+        GnuPropertyLookup::NotDeclared => (Status::Disabled, Status::Disabled),
+        GnuPropertyLookup::Malformed => (Status::Unknown, Status::Unknown),
+    }
 }
 
 fn detect_aarch64_pac_bti(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
@@ -259,19 +488,23 @@ fn detect_aarch64_pac_bti(elf: &Elf<'_>, data: &[u8]) -> (Status, Status) {
     const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 1 << 0;
     const GNU_PROPERTY_AARCH64_FEATURE_1_PAC: u32 = 1 << 1;
 
-    let feature_bits = read_gnu_property_and_feature(elf, data, GNU_PROPERTY_AARCH64_FEATURE_1_AND);
-    let bti = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0 {
-        Status::Enabled
-    } else {
-        Status::Disabled
-    };
-    let pac = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_PAC != 0 {
-        Status::Enabled
-    } else {
-        Status::Disabled
-    };
-
-    (pac, bti)
+    match read_gnu_property_and_feature(elf, data, GNU_PROPERTY_AARCH64_FEATURE_1_AND) {
+        GnuPropertyLookup::Found(feature_bits) => {
+            let bti = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0 {
+                Status::Enabled
+            } else {
+                Status::Disabled
+            };
+            let pac = if feature_bits & GNU_PROPERTY_AARCH64_FEATURE_1_PAC != 0 {
+                Status::Enabled
+            } else {
+                Status::Disabled
+            };
+            (pac, bti)
+        }
+        GnuPropertyLookup::NotDeclared => (Status::Disabled, Status::Disabled),
+        GnuPropertyLookup::Malformed => (Status::Unknown, Status::Unknown),
+    }
 }
 
 fn read_u32(bytes: &[u8], little_endian: bool) -> u32 {
@@ -347,12 +580,12 @@ fn detect_base_address(elf: &Elf<'_>) -> Option<u64> {
 }
 
 fn detect_fortify(elf: &Elf<'_>) -> Status {
-    if is_static_stripped(elf) {
+    if has_no_symbols(elf) {
         return Status::Unknown;
     }
 
     let fortified = referenced_dyn_symbol_names(elf).any(is_fortify_symbol)
-        || (elf.dynamic.is_none()
+        || (is_statically_linked(elf)
             && defined_symbol_names(elf).any(is_fortify_chk_symbol)
             && defined_symbol_names(elf)
                 .any(|name| matches!(name, "__fortify_fail" | "__chk_fail")));

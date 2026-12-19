@@ -701,3 +701,278 @@ fn conflicting_color_flags_are_rejected() {
         .unwrap();
     assert!(!output.status.success());
 }
+
+fn build_gnu_property_note(property_type: u32, data: &[u8]) -> Vec<u8> {
+    let mut desc = Vec::new();
+    desc.extend_from_slice(&property_type.to_le_bytes());
+    desc.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    desc.extend_from_slice(data);
+    while desc.len() % 8 != 0 {
+        desc.push(0);
+    }
+
+    let mut note = Vec::new();
+    note.extend_from_slice(&4u32.to_le_bytes()); // n_namesz ("GNU\0")
+    note.extend_from_slice(&(desc.len() as u32).to_le_bytes()); // n_descsz
+    note.extend_from_slice(&5u32.to_le_bytes()); // NT_GNU_PROPERTY_TYPE_0
+    note.extend_from_slice(b"GNU\0");
+    note.extend_from_slice(&desc);
+    note
+}
+
+#[derive(Clone, Copy)]
+enum GnuPropertyLayout {
+    OnlyPtNote,
+    OnlyPtGnuProperty,
+    BothPtNoteAndPtGnuProperty,
+    OnlySectionHeader,
+}
+
+fn write_elf64_with_gnu_property_layout(
+    name: &str,
+    machine: u16,
+    note_bytes: &[u8],
+    layout: GnuPropertyLayout,
+) -> PathBuf {
+    const PT_NOTE: u32 = 4;
+    const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+    const SHT_STRTAB: u32 = 3;
+    const SHT_NOTE: u32 = 7;
+
+    match layout {
+        GnuPropertyLayout::OnlyPtNote
+        | GnuPropertyLayout::OnlyPtGnuProperty
+        | GnuPropertyLayout::BothPtNoteAndPtGnuProperty => {
+            let ph_types: &[u32] = match layout {
+                GnuPropertyLayout::OnlyPtNote => &[PT_NOTE],
+                GnuPropertyLayout::OnlyPtGnuProperty => &[PT_GNU_PROPERTY],
+                GnuPropertyLayout::BothPtNoteAndPtGnuProperty => &[PT_NOTE, PT_GNU_PROPERTY],
+                GnuPropertyLayout::OnlySectionHeader => unreachable!(),
+            };
+            let note_offset = 0x40 + 0x38 * ph_types.len();
+            let mut data = vec![0u8; note_offset];
+            data[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            data[4] = 2; // ELFCLASS64
+            data[5] = 1; // ELFDATA2LSB
+            data[6] = 1; // EV_CURRENT
+            data[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            data[0x12..0x14].copy_from_slice(&machine.to_le_bytes());
+            data[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+            data[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+            data[0x34..0x36].copy_from_slice(&0x40u16.to_le_bytes()); // e_ehsize
+            data[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes()); // e_phentsize
+            data[0x38..0x3a].copy_from_slice(&(ph_types.len() as u16).to_le_bytes());
+
+            for (idx, &p_type) in ph_types.iter().enumerate() {
+                let start = 0x40 + idx * 0x38;
+                let ph = &mut data[start..start + 0x38];
+                ph[0x00..0x04].copy_from_slice(&p_type.to_le_bytes());
+                ph[0x04..0x08].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+                ph[0x08..0x10].copy_from_slice(&(note_offset as u64).to_le_bytes());
+                ph[0x20..0x28].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes());
+                ph[0x28..0x30].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes());
+                ph[0x30..0x38].copy_from_slice(&8u64.to_le_bytes()); // p_align
+            }
+            data.extend_from_slice(note_bytes);
+            write_fixture_file(name, &data)
+        }
+        GnuPropertyLayout::OnlySectionHeader => {
+            let shstrtab = b"\0.shstrtab\0.note.gnu.property\0";
+            let note_offset = 0x40usize;
+            let shstrtab_offset = note_offset + note_bytes.len();
+            let shoff_raw = shstrtab_offset + shstrtab.len();
+            let shoff = (shoff_raw + 7) & !7;
+
+            let mut data = vec![0u8; shoff + 3 * 0x40];
+            data[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            data[4] = 2; // ELFCLASS64
+            data[5] = 1; // ELFDATA2LSB
+            data[6] = 1; // EV_CURRENT
+            data[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            data[0x12..0x14].copy_from_slice(&machine.to_le_bytes());
+            data[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+            data[0x34..0x36].copy_from_slice(&0x40u16.to_le_bytes()); // e_ehsize
+            data[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes()); // e_shentsize
+            data[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+            data[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+            data[note_offset..note_offset + note_bytes.len()].copy_from_slice(note_bytes);
+            data[shstrtab_offset..shstrtab_offset + shstrtab.len()].copy_from_slice(shstrtab);
+
+            // Section 1: .shstrtab
+            let sh1 = &mut data[shoff + 0x40..shoff + 0x80];
+            sh1[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // sh_name
+            sh1[0x04..0x08].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+            sh1[0x18..0x20].copy_from_slice(&(shstrtab_offset as u64).to_le_bytes());
+            sh1[0x20..0x28].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            sh1[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // sh_addralign
+
+            // Section 2: .note.gnu.property
+            let sh2 = &mut data[shoff + 0x80..shoff + 0xc0];
+            sh2[0x00..0x04].copy_from_slice(&11u32.to_le_bytes()); // sh_name
+            sh2[0x04..0x08].copy_from_slice(&SHT_NOTE.to_le_bytes());
+            sh2[0x18..0x20].copy_from_slice(&(note_offset as u64).to_le_bytes());
+            sh2[0x20..0x28].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes());
+            sh2[0x30..0x38].copy_from_slice(&8u64.to_le_bytes()); // sh_addralign
+
+            write_fixture_file(name, &data)
+        }
+    }
+}
+
+#[test]
+fn gnu_property_layouts_agree_for_aarch64_and_x86_64() {
+    let layouts = [
+        ("pt-note", GnuPropertyLayout::OnlyPtNote),
+        ("pt-gnu-property", GnuPropertyLayout::OnlyPtGnuProperty),
+        (
+            "both-headers",
+            GnuPropertyLayout::BothPtNoteAndPtGnuProperty,
+        ),
+        ("section-only", GnuPropertyLayout::OnlySectionHeader),
+    ];
+
+    let aarch64_note = build_gnu_property_note(0xc000_0000, &3u32.to_le_bytes());
+    let x86_note = build_gnu_property_note(0xc000_0002, &3u32.to_le_bytes());
+
+    for (label, layout) in layouts {
+        let aarch64_path = write_elf64_with_gnu_property_layout(
+            &format!("aarch64-prop-{label}.bin"),
+            183,
+            &aarch64_note,
+            layout,
+        );
+        let aarch64_report = checksec_report(&aarch64_path);
+        assert_eq!(
+            aarch64_report.get("PAC").unwrap(),
+            "Enabled",
+            "aarch64 PAC mismatch for {label}"
+        );
+        assert_eq!(
+            aarch64_report.get("BTI").unwrap(),
+            "Enabled",
+            "aarch64 BTI mismatch for {label}"
+        );
+
+        let x86_path = write_elf64_with_gnu_property_layout(
+            &format!("x86-prop-{label}.bin"),
+            62,
+            &x86_note,
+            layout,
+        );
+        let x86_report = checksec_report(&x86_path);
+        assert_eq!(
+            x86_report.get("SHSTK").unwrap(),
+            "Enabled",
+            "x86 SHSTK mismatch for {label}"
+        );
+        assert_eq!(
+            x86_report.get("IBT").unwrap(),
+            "Enabled",
+            "x86 IBT mismatch for {label}"
+        );
+    }
+}
+
+#[test]
+fn malformed_gnu_property_notes_do_not_hang_or_report_disabled() {
+    // 1. Truncated PT_NOTE (4 bytes < 12-byte Nhdr) previously caused an infinite loop in goblin.
+    let truncated_note = write_elf64_with_gnu_property_layout(
+        "truncated-pt-note.bin",
+        62,
+        &[1, 2, 3, 4],
+        GnuPropertyLayout::OnlyPtNote,
+    );
+    let truncated_report = checksec_report(&truncated_note);
+    assert_eq!(truncated_report.get("SHSTK").unwrap(), "Unknown");
+    assert_eq!(truncated_report.get("IBT").unwrap(), "Unknown");
+
+    // 2. Out-of-bounds PT_GNU_PROPERTY segment.
+    let mut oob = std::fs::read(&truncated_note).unwrap();
+    oob[0x40..0x44].copy_from_slice(&0x6474_e553u32.to_le_bytes()); // PT_GNU_PROPERTY
+    oob[0x60..0x68].copy_from_slice(&0x4000u64.to_le_bytes()); // p_filesz past EOF
+    let oob_path = write_fixture_file("oob-pt-gnu-property.bin", &oob);
+    let oob_report = checksec_report(&oob_path);
+    assert_eq!(oob_report.get("SHSTK").unwrap(), "Unknown");
+    assert_eq!(oob_report.get("IBT").unwrap(), "Unknown");
+
+    // 3. Invalid alignment (p_align = 16) in PT_GNU_PROPERTY.
+    let mut bad_align = std::fs::read(&truncated_note).unwrap();
+    bad_align[0x40..0x44].copy_from_slice(&0x6474_e553u32.to_le_bytes());
+    bad_align[0x70..0x78].copy_from_slice(&16u64.to_le_bytes()); // invalid p_align
+    let bad_align_path = write_fixture_file("bad-align-pt-gnu-property.bin", &bad_align);
+    let bad_align_report = checksec_report(&bad_align_path);
+    assert_eq!(bad_align_report.get("SHSTK").unwrap(), "Unknown");
+    assert_eq!(bad_align_report.get("IBT").unwrap(), "Unknown");
+
+    // 4. Wrong pr_datasz (2 bytes instead of required 4 bytes) for AArch64 FEATURE_1_AND.
+    let bad_datasz_note = build_gnu_property_note(0xc000_0000, &[3, 0]);
+    let bad_datasz_path = write_elf64_with_gnu_property_layout(
+        "bad-datasz-aarch64.bin",
+        183,
+        &bad_datasz_note,
+        GnuPropertyLayout::OnlyPtGnuProperty,
+    );
+    let bad_datasz_report = checksec_report(&bad_datasz_path);
+    assert_eq!(bad_datasz_report.get("PAC").unwrap(), "Unknown");
+    assert_eq!(bad_datasz_report.get("BTI").unwrap(), "Unknown");
+}
+
+#[test]
+fn fifo_named_pipe_is_rejected_without_blocking() {
+    let output_dir = repo_root().join("target").join("checksec-fixtures");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let fifo_path = output_dir.join(format!("nonblocking-{}.fifo", std::process::id()));
+    let _ = std::fs::remove_file(&fifo_path);
+
+    let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(status.success(), "failed to create test FIFO");
+
+    let stderr = run_checksec_failure(&fifo_path);
+    let _ = std::fs::remove_file(&fifo_path);
+    assert!(stderr.contains("is not a regular file"));
+}
+
+#[test]
+fn static_pie_binary_reports_canary_and_fortify_accurately() {
+    let output_dir = repo_root().join("target").join("checksec-fixtures");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let binary = output_dir.join("static-pie-hardened");
+    let source = repo_root()
+        .join("tests")
+        .join("fixtures")
+        .join("checksec_probe.c");
+
+    let status = Command::new("cc")
+        .arg(&source)
+        .args([
+            "-O2",
+            "-D_FORTIFY_SOURCE=2",
+            "-fstack-protector-all",
+            "-static-pie",
+        ])
+        .arg("-o")
+        .arg(&binary)
+        .status()
+        .unwrap();
+    if !status.success() {
+        return;
+    }
+
+    let report = checksec_report(&binary);
+    assert_eq!(report.get("PIE").unwrap(), "Enabled");
+    assert_eq!(report.get("Canary").unwrap(), "Enabled");
+    assert_eq!(report.get("FORTIFY").unwrap(), "Enabled");
+
+    let stripped = output_dir.join("static-pie-stripped");
+    std::fs::copy(&binary, &stripped).unwrap();
+    let strip_status = Command::new("strip").arg(&stripped).status().unwrap();
+    assert!(strip_status.success(), "failed to strip static-pie fixture");
+
+    let stripped_report = checksec_report(&stripped);
+    assert_eq!(stripped_report.get("PIE").unwrap(), "Enabled");
+    assert_eq!(stripped_report.get("Stripped").unwrap(), "Enabled");
+    assert_eq!(stripped_report.get("Canary").unwrap(), "Unknown");
+    assert_eq!(stripped_report.get("FORTIFY").unwrap(), "Unknown");
+}

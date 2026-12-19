@@ -18,7 +18,10 @@ use syscalls::Sysno;
 use crate::cli::ColorMode;
 use crate::{json_escape, should_use_color};
 
-use self::bpf::{InstallSource, SockFilter, AARCH64, ARM, I386, RISCV64, X86_64};
+use self::bpf::{
+    seccomp_flag_u32, InstallSource, SockFilter, AARCH64, ARM, I386, RISCV64, X32_SYSCALL_BIT,
+    X86_64,
+};
 use self::format::{disassemble_rules, format_program_with_options, DecodedRule};
 use self::reader::read_filter_program;
 
@@ -61,6 +64,7 @@ enum PendingSeccomp {
 enum InstallStatus {
     Loaded,
     LoadedListener(i64),
+    TsyncFailed(i64),
     Failed(i32),
 }
 
@@ -71,18 +75,30 @@ impl InstallStatus {
             Self::Failed(errno)
         } else if matches!(
             source,
-            InstallSource::SeccompFilter { flags } if flags & libc::SECCOMP_FILTER_FLAG_NEW_LISTENER != 0
+            InstallSource::SeccompFilter { flags }
+                if flags & seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0
         ) {
             Self::LoadedListener(sval)
+        } else if matches!(
+            source,
+            InstallSource::SeccompFilter { flags }
+                if flags & seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC) != 0 && sval > 0
+        ) {
+            Self::TsyncFailed(sval)
         } else {
             Self::Loaded
         }
+    }
+
+    fn is_loaded(&self) -> bool {
+        matches!(self, Self::Loaded | Self::LoadedListener(_))
     }
 
     fn describe(&self) -> String {
         match self {
             Self::Loaded => "loaded".to_string(),
             Self::LoadedListener(fd) => format!("loaded (listener fd={fd})"),
+            Self::TsyncFailed(tid) => format!("failed (tsync conflict, tid={tid})"),
             Self::Failed(errno) => {
                 let name = Errno::from_raw(*errno);
                 format!("failed ({name:?}, errno={errno})")
@@ -97,13 +113,27 @@ impl InstallStatus {
         }
         match self {
             Self::Loaded | Self::LoadedListener(_) => format!("{GREEN}{text}{RESET}"),
-            Self::Failed(_) => format!("{RED}{text}{RESET}"),
+            Self::TsyncFailed(_) | Self::Failed(_) => format!("{RED}{text}{RESET}"),
         }
     }
 
     fn errno(&self) -> Option<i32> {
         match self {
             Self::Failed(errno) => Some(*errno),
+            _ => None,
+        }
+    }
+
+    fn failed_tid(&self) -> Option<i64> {
+        match self {
+            Self::TsyncFailed(tid) => Some(*tid),
+            _ => None,
+        }
+    }
+
+    fn listener_fd(&self) -> Option<i64> {
+        match self {
+            Self::LoadedListener(fd) => Some(*fd),
             _ => None,
         }
     }
@@ -115,6 +145,8 @@ struct CapturedEvent {
     mode: &'static str,
     status: String,
     errno: Option<i32>,
+    failed_tid: Option<i64>,
+    listener_fd: Option<i64>,
     rules: Vec<DecodedRule>,
 }
 
@@ -148,18 +180,28 @@ fn format_trace_json(
                 Some(code) => code.to_string(),
                 None => "null".to_string(),
             };
+            let failed_tid_str = match ev.failed_tid {
+                Some(tid) => tid.to_string(),
+                None => "null".to_string(),
+            };
+            let listener_fd_str = match ev.listener_fd {
+                Some(fd) => fd.to_string(),
+                None => "null".to_string(),
+            };
             let rules_block = if rules_json.is_empty() {
                 "[]".to_string()
             } else {
                 format!("[\n{}\n      ]", rules_json.join(",\n"))
             };
             format!(
-                "    {{\n      \"pid\": {},\n      \"source\": {},\n      \"mode\": {},\n      \"status\": {},\n      \"errno\": {},\n      \"rules\": {}\n    }}",
+                "    {{\n      \"pid\": {},\n      \"source\": {},\n      \"mode\": {},\n      \"status\": {},\n      \"errno\": {},\n      \"failed_tid\": {},\n      \"listener_fd\": {},\n      \"rules\": {}\n    }}",
                 ev.pid,
                 json_escape(&ev.source),
                 json_escape(ev.mode),
                 json_escape(&ev.status),
                 errno_str,
+                failed_tid_str,
+                listener_fd_str,
                 rules_block,
             )
         })
@@ -222,38 +264,57 @@ fn print_seccomp_program(
 }
 
 fn classify_seccomp_syscall(arch: u32, nr: u64) -> Option<(SeccompSyscallKind, bool)> {
-    let nr = nr as usize;
     match arch {
-        X86_64 => match syscalls::x86_64::Sysno::new(nr)? {
-            syscalls::x86_64::Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
-            syscalls::x86_64::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
-            _ => None,
-        },
-        I386 => match syscalls::x86::Sysno::new(nr)? {
-            syscalls::x86::Sysno::prctl => Some((SeccompSyscallKind::Prctl, true)),
-            syscalls::x86::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, true)),
-            _ => None,
-        },
-        AARCH64 => match syscalls::aarch64::Sysno::new(nr)? {
-            syscalls::aarch64::Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
-            syscalls::aarch64::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
-            _ => None,
-        },
-        ARM => match syscalls::arm::Sysno::new(nr)? {
-            syscalls::arm::Sysno::prctl => Some((SeccompSyscallKind::Prctl, true)),
-            syscalls::arm::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, true)),
-            _ => None,
-        },
-        RISCV64 => match syscalls::riscv64::Sysno::new(nr)? {
-            syscalls::riscv64::Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
-            syscalls::riscv64::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
-            _ => None,
-        },
-        _ => match Sysno::new(nr)? {
-            Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
-            Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
-            _ => None,
-        },
+        X86_64 => {
+            let is_x32 = nr & X32_SYSCALL_BIT != 0;
+            let raw_nr = if is_x32 { nr & !X32_SYSCALL_BIT } else { nr };
+            let nr = usize::try_from(raw_nr).ok()?;
+            match syscalls::x86_64::Sysno::new(nr)? {
+                syscalls::x86_64::Sysno::prctl => Some((SeccompSyscallKind::Prctl, is_x32)),
+                syscalls::x86_64::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, is_x32)),
+                _ => None,
+            }
+        }
+        I386 => {
+            let nr = usize::try_from(nr).ok()?;
+            match syscalls::x86::Sysno::new(nr)? {
+                syscalls::x86::Sysno::prctl => Some((SeccompSyscallKind::Prctl, true)),
+                syscalls::x86::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, true)),
+                _ => None,
+            }
+        }
+        AARCH64 => {
+            let nr = usize::try_from(nr).ok()?;
+            match syscalls::aarch64::Sysno::new(nr)? {
+                syscalls::aarch64::Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
+                syscalls::aarch64::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
+                _ => None,
+            }
+        }
+        ARM => {
+            let nr = usize::try_from(nr).ok()?;
+            match syscalls::arm::Sysno::new(nr)? {
+                syscalls::arm::Sysno::prctl => Some((SeccompSyscallKind::Prctl, true)),
+                syscalls::arm::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, true)),
+                _ => None,
+            }
+        }
+        RISCV64 => {
+            let nr = usize::try_from(nr).ok()?;
+            match syscalls::riscv64::Sysno::new(nr)? {
+                syscalls::riscv64::Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
+                syscalls::riscv64::Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
+                _ => None,
+            }
+        }
+        _ => {
+            let nr = usize::try_from(nr).ok()?;
+            match Sysno::new(nr)? {
+                Sysno::prctl => Some((SeccompSyscallKind::Prctl, false)),
+                Sysno::seccomp => Some((SeccompSyscallKind::Seccomp, false)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -267,13 +328,12 @@ fn normalize_arg(value: u64, compat32: bool) -> u64 {
 
 fn inspect_syscall_entry(pid: Pid, arch: u32, nr: u64, args: [u64; 6]) -> Option<PendingSeccomp> {
     let (kind, compat32) = classify_seccomp_syscall(arch, nr)?;
-    let arg0 = normalize_arg(args[0], compat32);
-    let arg1 = normalize_arg(args[1], compat32);
     let arg2 = normalize_arg(args[2], compat32);
 
     match kind {
-        SeccompSyscallKind::Prctl if arg0 == libc::PR_SET_SECCOMP as u64 => {
-            if arg1 == libc::SECCOMP_MODE_FILTER as u64 {
+        SeccompSyscallKind::Prctl if (args[0] as u32) == libc::PR_SET_SECCOMP as u32 => {
+            let mode = normalize_arg(args[1], compat32);
+            if mode == libc::SECCOMP_MODE_FILTER as u64 {
                 let source = InstallSource::PrctlFilter;
                 match read_filter_program(pid, arg2 as usize, compat32) {
                     Ok(rules) => Some(PendingSeccomp::Filter {
@@ -286,7 +346,7 @@ fn inspect_syscall_entry(pid: Pid, arch: u32, nr: u64, args: [u64; 6]) -> Option
                         error: format!("{err:#}"),
                     }),
                 }
-            } else if arg1 == libc::SECCOMP_MODE_STRICT as u64 {
+            } else if mode == libc::SECCOMP_MODE_STRICT as u64 {
                 Some(PendingSeccomp::Strict {
                     source: InstallSource::PrctlStrict,
                 })
@@ -294,8 +354,9 @@ fn inspect_syscall_entry(pid: Pid, arch: u32, nr: u64, args: [u64; 6]) -> Option
                 None
             }
         }
-        SeccompSyscallKind::Seccomp if arg0 == libc::SECCOMP_SET_MODE_FILTER as u64 => {
-            let source = InstallSource::SeccompFilter { flags: arg1 };
+        SeccompSyscallKind::Seccomp if (args[0] as u32) == libc::SECCOMP_SET_MODE_FILTER => {
+            let flags = args[1] as u32;
+            let source = InstallSource::SeccompFilter { flags };
             match read_filter_program(pid, arg2 as usize, compat32) {
                 Ok(rules) => Some(PendingSeccomp::Filter {
                     source,
@@ -308,9 +369,10 @@ fn inspect_syscall_entry(pid: Pid, arch: u32, nr: u64, args: [u64; 6]) -> Option
                 }),
             }
         }
-        SeccompSyscallKind::Seccomp if arg0 == libc::SECCOMP_SET_MODE_STRICT as u64 => {
+        SeccompSyscallKind::Seccomp if (args[0] as u32) == libc::SECCOMP_SET_MODE_STRICT => {
+            let flags = args[1] as u32;
             Some(PendingSeccomp::Strict {
-                source: InstallSource::SeccompStrict { flags: arg1 },
+                source: InstallSource::SeccompStrict { flags },
             })
         }
         _ => None,
@@ -517,6 +579,112 @@ pub fn check(binary: String, args: Vec<String>, options: TraceOptions) -> Result
     }
 }
 
+struct ExitSink<'a> {
+    root_pid: Pid,
+    options: TraceOptions,
+    use_color: bool,
+    captured_events: &'a mut Vec<CapturedEvent>,
+    trace_errors: &'a mut Vec<String>,
+}
+
+fn handle_pending_exit(
+    tid: Pid,
+    pending: PendingSeccomp,
+    sval: i64,
+    is_error: u8,
+    sink: &mut ExitSink<'_>,
+) -> bool {
+    match pending {
+        PendingSeccomp::Filter {
+            source,
+            arch,
+            rules,
+        } => {
+            let outcome = InstallStatus::from_syscall_exit(source, sval, is_error);
+            if sink.options.json {
+                sink.captured_events.push(CapturedEvent {
+                    pid: tid.as_raw(),
+                    source: source.describe(),
+                    mode: "filter",
+                    status: outcome.describe(),
+                    errno: outcome.errno(),
+                    failed_tid: outcome.failed_tid(),
+                    listener_fd: outcome.listener_fd(),
+                    rules: disassemble_rules(&rules, Some(arch)),
+                });
+            } else {
+                print_seccomp_program(
+                    tid,
+                    sink.root_pid,
+                    source,
+                    Some(arch),
+                    Some(&rules),
+                    &outcome,
+                    sink.use_color,
+                );
+            }
+            sink.options.stop_after_filter && outcome.is_loaded()
+        }
+        PendingSeccomp::Strict { source } => {
+            let outcome = InstallStatus::from_syscall_exit(source, sval, is_error);
+            if sink.options.json {
+                sink.captured_events.push(CapturedEvent {
+                    pid: tid.as_raw(),
+                    source: source.describe(),
+                    mode: "strict",
+                    status: outcome.describe(),
+                    errno: outcome.errno(),
+                    failed_tid: outcome.failed_tid(),
+                    listener_fd: outcome.listener_fd(),
+                    rules: Vec::new(),
+                });
+            } else {
+                print_seccomp_program(
+                    tid,
+                    sink.root_pid,
+                    source,
+                    None,
+                    None,
+                    &outcome,
+                    sink.use_color,
+                );
+            }
+            sink.options.stop_after_filter && outcome.is_loaded()
+        }
+        PendingSeccomp::ReadError { source, error } => {
+            let outcome = InstallStatus::from_syscall_exit(source, sval, is_error);
+            if !outcome.is_loaded() {
+                if sink.options.json {
+                    sink.captured_events.push(CapturedEvent {
+                        pid: tid.as_raw(),
+                        source: source.describe(),
+                        mode: "filter",
+                        status: outcome.describe(),
+                        errno: outcome.errno(),
+                        failed_tid: outcome.failed_tid(),
+                        listener_fd: outcome.listener_fd(),
+                        rules: Vec::new(),
+                    });
+                } else {
+                    print_seccomp_program(
+                        tid,
+                        sink.root_pid,
+                        source,
+                        None,
+                        None,
+                        &outcome,
+                        sink.use_color,
+                    );
+                }
+                false
+            } else {
+                sink.trace_errors.push(error);
+                sink.options.stop_after_filter
+            }
+        }
+    }
+}
+
 fn trace_child(root_pid: Pid, binary: &str, args: &[String], options: TraceOptions) -> Result<()> {
     let use_color = !options.json && should_use_color(options.color);
     if !options.json {
@@ -611,98 +779,22 @@ fn trace_child(root_pid: Pid, binary: &str, args: &[String], options: TraceOptio
                         libc::PTRACE_SYSCALL_INFO_EXIT => {
                             let exit = unsafe { info.u.exit };
                             if let Some(pending) = pending_filters.remove(&tid) {
-                                match pending {
-                                    PendingSeccomp::Filter {
-                                        source,
-                                        arch,
-                                        rules,
-                                    } => {
-                                        let outcome = InstallStatus::from_syscall_exit(
-                                            source,
-                                            exit.sval,
-                                            exit.is_error,
-                                        );
-                                        if options.json {
-                                            captured_events.push(CapturedEvent {
-                                                pid: tid.as_raw(),
-                                                source: source.describe(),
-                                                mode: "filter",
-                                                status: outcome.describe(),
-                                                errno: outcome.errno(),
-                                                rules: disassemble_rules(&rules, Some(arch)),
-                                            });
-                                        } else {
-                                            print_seccomp_program(
-                                                tid,
-                                                root_pid,
-                                                source,
-                                                Some(arch),
-                                                Some(&rules),
-                                                &outcome,
-                                                use_color,
-                                            );
-                                        }
-                                        if options.stop_after_filter
-                                            && !matches!(outcome, InstallStatus::Failed(_))
-                                        {
-                                            stopped_after_filter = true;
-                                            continue;
-                                        }
-                                    }
-                                    PendingSeccomp::Strict { source } => {
-                                        let outcome = InstallStatus::from_syscall_exit(
-                                            source,
-                                            exit.sval,
-                                            exit.is_error,
-                                        );
-                                        if options.json {
-                                            captured_events.push(CapturedEvent {
-                                                pid: tid.as_raw(),
-                                                source: source.describe(),
-                                                mode: "strict",
-                                                status: outcome.describe(),
-                                                errno: outcome.errno(),
-                                                rules: Vec::new(),
-                                            });
-                                        } else {
-                                            print_seccomp_program(
-                                                tid, root_pid, source, None, None, &outcome,
-                                                use_color,
-                                            );
-                                        }
-                                        if options.stop_after_filter
-                                            && !matches!(outcome, InstallStatus::Failed(_))
-                                        {
-                                            stopped_after_filter = true;
-                                            continue;
-                                        }
-                                    }
-                                    PendingSeccomp::ReadError { source, error } => {
-                                        let outcome = InstallStatus::from_syscall_exit(
-                                            source,
-                                            exit.sval,
-                                            exit.is_error,
-                                        );
-                                        if matches!(outcome, InstallStatus::Failed(_)) {
-                                            if options.json {
-                                                captured_events.push(CapturedEvent {
-                                                    pid: tid.as_raw(),
-                                                    source: source.describe(),
-                                                    mode: "filter",
-                                                    status: outcome.describe(),
-                                                    errno: outcome.errno(),
-                                                    rules: Vec::new(),
-                                                });
-                                            } else {
-                                                print_seccomp_program(
-                                                    tid, root_pid, source, None, None, &outcome,
-                                                    use_color,
-                                                );
-                                            }
-                                        } else {
-                                            trace_errors.push(error);
-                                        }
-                                    }
+                                let mut sink = ExitSink {
+                                    root_pid,
+                                    options,
+                                    use_color,
+                                    captured_events: &mut captured_events,
+                                    trace_errors: &mut trace_errors,
+                                };
+                                if handle_pending_exit(
+                                    tid,
+                                    pending,
+                                    exit.sval,
+                                    exit.is_error,
+                                    &mut sink,
+                                ) {
+                                    stopped_after_filter = true;
+                                    continue;
                                 }
                             }
                         }
@@ -842,8 +934,12 @@ mod tests {
 
     #[test]
     fn install_source_describes_flags_and_preserves_unknown_bits() {
+        use super::bpf::seccomp_flag_u32;
+
         let description = InstallSource::SeccompFilter {
-            flags: libc::SECCOMP_FILTER_FLAG_TSYNC | libc::SECCOMP_FILTER_FLAG_LOG | 0x8000,
+            flags: seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC)
+                | seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_LOG)
+                | 0x8000,
         }
         .describe();
 
@@ -880,21 +976,73 @@ mod tests {
 
     #[test]
     fn install_status_reflects_syscall_exit_outcome() {
-        use super::InstallStatus;
+        use super::{
+            bpf::{seccomp_flag_u32, X32_SYSCALL_BIT, X86_64},
+            classify_seccomp_syscall, InstallStatus, SeccompSyscallKind,
+        };
 
         let ok = InstallStatus::from_syscall_exit(InstallSource::PrctlFilter, 0, 0);
         assert_eq!(ok, InstallStatus::Loaded);
+        assert!(ok.is_loaded());
         assert_eq!(ok.describe(), "loaded");
+        assert_eq!(ok.errno(), None);
+        assert_eq!(ok.failed_tid(), None);
+        assert_eq!(ok.listener_fd(), None);
 
         let listener = InstallStatus::from_syscall_exit(
             InstallSource::SeccompFilter {
-                flags: libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                flags: seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER),
             },
             7,
             0,
         );
         assert_eq!(listener, InstallStatus::LoadedListener(7));
+        assert!(listener.is_loaded());
         assert_eq!(listener.describe(), "loaded (listener fd=7)");
+        assert_eq!(listener.errno(), None);
+        assert_eq!(listener.failed_tid(), None);
+        assert_eq!(listener.listener_fd(), Some(7));
+
+        let tsync_ok = InstallStatus::from_syscall_exit(
+            InstallSource::SeccompFilter {
+                flags: seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC),
+            },
+            0,
+            0,
+        );
+        assert_eq!(tsync_ok, InstallStatus::Loaded);
+        assert!(tsync_ok.is_loaded());
+
+        let tsync_conflict = InstallStatus::from_syscall_exit(
+            InstallSource::SeccompFilter {
+                flags: seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC),
+            },
+            1234,
+            0,
+        );
+        assert_eq!(tsync_conflict, InstallStatus::TsyncFailed(1234));
+        assert!(!tsync_conflict.is_loaded());
+        assert_eq!(
+            tsync_conflict.describe(),
+            "failed (tsync conflict, tid=1234)"
+        );
+        assert!(tsync_conflict.describe_colored(true).contains("\x1b[31m"));
+        assert_eq!(tsync_conflict.errno(), None);
+        assert_eq!(tsync_conflict.failed_tid(), Some(1234));
+        assert_eq!(tsync_conflict.listener_fd(), None);
+
+        let tsync_esrch = InstallStatus::from_syscall_exit(
+            InstallSource::SeccompFilter {
+                flags: seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC)
+                    | seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC_ESRCH),
+            },
+            -(libc::ESRCH as i64),
+            1,
+        );
+        assert_eq!(tsync_esrch, InstallStatus::Failed(libc::ESRCH));
+        assert!(!tsync_esrch.is_loaded());
+        assert_eq!(tsync_esrch.errno(), Some(libc::ESRCH));
+        assert_eq!(tsync_esrch.failed_tid(), None);
 
         let failed = InstallStatus::from_syscall_exit(
             InstallSource::SeccompFilter { flags: 0 },
@@ -902,8 +1050,20 @@ mod tests {
             1,
         );
         assert_eq!(failed, InstallStatus::Failed(libc::EINVAL));
+        assert!(!failed.is_loaded());
         assert!(failed.describe().contains("failed"));
         assert!(failed.describe().contains("EINVAL"));
+        assert_eq!(failed.errno(), Some(libc::EINVAL));
+        assert_eq!(failed.failed_tid(), None);
+
+        assert_eq!(
+            classify_seccomp_syscall(X86_64, X32_SYSCALL_BIT | 317),
+            Some((SeccompSyscallKind::Seccomp, true))
+        );
+        assert_eq!(
+            classify_seccomp_syscall(X86_64, X32_SYSCALL_BIT | 157),
+            Some((SeccompSyscallKind::Prctl, true))
+        );
     }
 
     #[test]
@@ -1046,5 +1206,101 @@ mod tests {
         assert!(colored.contains("if (A == execve) goto 0003"));
         assert!(colored.contains("raw rule: code=0x0104"));
         assert!(colored.contains("\x1b[33mreturn ERRNO(1) [EPERM]\x1b[0m"));
+    }
+
+    #[test]
+    fn tsync_failure_then_success_retains_both_events_and_stops_only_on_success() {
+        use super::{
+            bpf::{InstallSource, SockFilter, BPF_RET_K, X86_64},
+            format_trace_json, handle_pending_exit, ExitSink, PendingSeccomp, TraceOptions,
+        };
+        use crate::cli::ColorMode;
+        use nix::unistd::Pid;
+
+        let rules = vec![SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: libc::SECCOMP_RET_ALLOW,
+        }];
+        let tsync_source = InstallSource::SeccompFilter {
+            flags: super::bpf::seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC),
+        };
+        let options = TraceOptions {
+            stop_after_filter: true,
+            timeout_secs: None,
+            json: true,
+            color: ColorMode::Never,
+        };
+        let root_pid = Pid::from_raw(1000);
+        let mut events = Vec::new();
+        let mut errors = Vec::new();
+
+        {
+            let mut sink = ExitSink {
+                root_pid,
+                options,
+                use_color: false,
+                captured_events: &mut events,
+                trace_errors: &mut errors,
+            };
+
+            // 1. TSYNC conflict (positive tid=1234, is_error=0) -> must NOT trigger stop.
+            let should_stop_first = handle_pending_exit(
+                root_pid,
+                PendingSeccomp::Filter {
+                    source: tsync_source,
+                    arch: X86_64,
+                    rules: rules.clone(),
+                },
+                1234,
+                0,
+                &mut sink,
+            );
+            assert!(!should_stop_first);
+
+            // 2. Subsequent successful TSYNC install (sval=0, is_error=0) -> MUST trigger stop.
+            let should_stop_second = handle_pending_exit(
+                root_pid,
+                PendingSeccomp::Filter {
+                    source: tsync_source,
+                    arch: X86_64,
+                    rules,
+                },
+                0,
+                0,
+                &mut sink,
+            );
+            assert!(should_stop_second);
+
+            // 3. ReadError where kernel still loaded the filter MUST also request stop.
+            let should_stop_read_err = handle_pending_exit(
+                root_pid,
+                PendingSeccomp::ReadError {
+                    source: InstallSource::PrctlFilter,
+                    error: "synthetic read error".to_string(),
+                },
+                0,
+                0,
+                &mut sink,
+            );
+            assert!(should_stop_read_err);
+        }
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(events[0].status, "failed (tsync conflict, tid=1234)");
+        assert_eq!(events[0].errno, None);
+        assert_eq!(events[0].failed_tid, Some(1234));
+        assert_eq!(events[1].status, "loaded");
+        assert_eq!(events[1].errno, None);
+        assert_eq!(events[1].failed_tid, None);
+
+        let json = format_trace_json("./demo", &[], root_pid, true, &events);
+        assert!(json.contains("\"status\": \"failed (tsync conflict, tid=1234)\""));
+        assert!(json.contains("\"errno\": null"));
+        assert!(json.contains("\"failed_tid\": 1234"));
+        assert!(json.contains("\"status\": \"loaded\""));
+        assert!(json.contains("\"failed_tid\": null"));
     }
 }

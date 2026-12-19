@@ -349,3 +349,55 @@ fn checkbox_missing_binary_reports_errno() {
     let stderr = run_syscage_failure(&missing, &[]);
     assert!(stderr.contains("execvp failed (errno=2)"));
 }
+
+#[test]
+fn tsync_conflict_is_reported_as_failed_with_tid_and_subsequent_retry_succeeds() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture_with_flags("seccomp_tsync_fail", &["-pthread"]);
+
+    let text_output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+    let conflict_tid: i64 = text_output
+        .lines()
+        .find_map(|line| line.strip_prefix("conflict_tid="))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|raw| raw.parse().ok())
+        .expect("fixture should print conflict_tid");
+    assert!(
+        text_output.contains(&format!(
+            "Status: failed (tsync conflict, tid={conflict_tid})"
+        )),
+        "expected tsync conflict status in output:\n{text_output}"
+    );
+    assert!(
+        text_output.matches("Status: loaded").count() >= 2,
+        "expected worker install and retried main install to load:\n{text_output}"
+    );
+    assert!(text_output.contains("second_rc=0"));
+
+    let json_output = run_syscage_with_flags(&fixture, &["--keep-running", "--json"], &[]);
+    assert!(json_output.contains("\"status\": \"failed (tsync conflict, tid="));
+    assert!(json_output.contains("\"errno\": null"));
+    assert!(json_output.contains("\"failed_tid\": "));
+    assert!(json_output.contains("\"status\": \"loaded\""));
+}
+
+#[test]
+fn seccomp_and_prctl_dirty_upper32_bits_are_still_detected() {
+    if !ptrace_is_permitted() {
+        return;
+    }
+    let fixture = build_fixture("seccomp_dirty_upper32");
+    let output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+
+    assert_eq!(
+        output.matches("=== Seccomp filter detected ===").count(),
+        2,
+        "both dirty-upper32 installs should be captured:\n{output}"
+    );
+    assert!(output.contains("flags=0x2 [LOG]"));
+    assert!(!output.contains("unknown="));
+    assert!(output.contains("prctl(PR_SET_SECCOMP)"));
+    assert!(output.contains("dirty upper32 filters installed"));
+}

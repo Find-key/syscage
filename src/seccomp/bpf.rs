@@ -1,6 +1,7 @@
 use std::mem::size_of;
 
 pub(crate) const AUDIT_ARCH_LE: u32 = 0x4000_0000;
+pub(crate) const X32_SYSCALL_BIT: u64 = 0x4000_0000;
 
 pub(crate) const X86_64: u32 = 0xc000_003e;
 pub(crate) const I386: u32 = 0x4000_0003;
@@ -120,9 +121,9 @@ pub(crate) struct FilterProgram {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum InstallSource {
-    SeccompFilter { flags: u64 },
+    SeccompFilter { flags: u32 },
     PrctlFilter,
-    SeccompStrict { flags: u64 },
+    SeccompStrict { flags: u32 },
     PrctlStrict,
 }
 
@@ -154,18 +155,32 @@ impl InstallSource {
     }
 }
 
-pub(crate) fn describe_seccomp_flags(flags: u64) -> String {
+#[allow(clippy::unnecessary_cast)]
+pub(crate) const fn seccomp_flag_u32(flag: libc::c_ulong) -> u32 {
+    flag as u32
+}
+
+pub(crate) fn describe_seccomp_flags(flags: u32) -> String {
     let mut names = Vec::new();
-    let mut known_mask = 0u64;
+    let mut known_mask = 0u32;
 
     let known = [
-        (libc::SECCOMP_FILTER_FLAG_TSYNC, "TSYNC"),
-        (libc::SECCOMP_FILTER_FLAG_LOG, "LOG"),
-        (libc::SECCOMP_FILTER_FLAG_SPEC_ALLOW, "SPEC_ALLOW"),
-        (libc::SECCOMP_FILTER_FLAG_NEW_LISTENER, "NEW_LISTENER"),
-        (libc::SECCOMP_FILTER_FLAG_TSYNC_ESRCH, "TSYNC_ESRCH"),
+        (seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC), "TSYNC"),
+        (seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_LOG), "LOG"),
         (
-            libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_SPEC_ALLOW),
+            "SPEC_ALLOW",
+        ),
+        (
+            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER),
+            "NEW_LISTENER",
+        ),
+        (
+            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC_ESRCH),
+            "TSYNC_ESRCH",
+        ),
+        (
+            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV),
             "WAIT_KILLABLE_RECV",
         ),
     ];

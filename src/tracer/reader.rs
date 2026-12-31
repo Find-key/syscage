@@ -1,9 +1,9 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use nix::sys::ptrace::{self, AddressType};
 use nix::unistd::Pid;
 use std::mem::{offset_of, size_of};
 
-use super::bpf::{FilterProgram, SockFilter, MAX_BPF_INSTRUCTIONS};
+use crate::seccomp::bpf::{FilterProgram, MAX_BPF_INSTRUCTIONS, SockFilter};
 
 const COMPAT32_SOCK_FPROG_SIZE: usize = 8;
 
@@ -136,5 +136,33 @@ mod tests {
         assert!(read_child_bytes(pid, 0, 8).is_err());
         assert!(read_child_bytes(pid, usize::MAX - 3, 8).is_err());
         assert!(read_child_bytes(pid, 0, 0).unwrap().is_empty());
+    }
+    #[test]
+    fn filter_program_header_reads_only_len_and_pointer_bytes() {
+        let len = 1u16;
+        #[cfg(target_pointer_width = "64")]
+        let filter_ptr = 0x1122_3344_5566_7788usize;
+        #[cfg(target_pointer_width = "32")]
+        let filter_ptr = 0x1122_3344usize;
+        let mut bytes = vec![0x41u8; std::mem::size_of::<libc::sock_fprog>()];
+
+        let len_offset = std::mem::offset_of!(libc::sock_fprog, len);
+        let ptr_offset = std::mem::offset_of!(libc::sock_fprog, filter);
+
+        bytes[len_offset..len_offset + std::mem::size_of::<u16>()]
+            .copy_from_slice(&len.to_ne_bytes());
+        bytes[ptr_offset..ptr_offset + std::mem::size_of::<usize>()]
+            .copy_from_slice(&filter_ptr.to_ne_bytes());
+
+        let parsed_len =
+            u16::from_ne_bytes(bytes[len_offset..len_offset + 2].try_into().unwrap()) as usize;
+        let parsed_ptr = usize::from_ne_bytes(
+            bytes[ptr_offset..ptr_offset + std::mem::size_of::<usize>()]
+                .try_into()
+                .unwrap(),
+        );
+
+        assert_eq!(parsed_len, 1);
+        assert_eq!(parsed_ptr, filter_ptr);
     }
 }

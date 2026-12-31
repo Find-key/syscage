@@ -33,6 +33,9 @@ int main(void) {
             _exit(1);
         }
         puts("child filter installed");
+#ifdef WAIT_AFTER_INSTALL
+        sleep(10);
+#endif
         _exit(0);
     }
 

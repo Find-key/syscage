@@ -94,12 +94,22 @@ pub(crate) enum LoadTarget {
     Generic(u32),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct SockFilter {
+    #[serde(serialize_with = "serialize_code")]
     pub(crate) code: u16,
     pub(crate) jt: u8,
     pub(crate) jf: u8,
+    #[serde(serialize_with = "serialize_k")]
     pub(crate) k: u32,
+}
+
+fn serialize_code<S: serde::Serializer>(code: &u16, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{code:#04x}"))
+}
+
+fn serialize_k<S: serde::Serializer>(k: &u32, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{k:#010x}"))
 }
 
 impl SockFilter {
@@ -117,89 +127,4 @@ impl SockFilter {
 pub(crate) struct FilterProgram {
     pub(crate) len: usize,
     pub(crate) filter_ptr: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum InstallSource {
-    SeccompFilter { flags: u32 },
-    PrctlFilter,
-    SeccompStrict { flags: u32 },
-    PrctlStrict,
-}
-
-impl InstallSource {
-    pub(crate) fn is_strict(self) -> bool {
-        matches!(self, Self::SeccompStrict { .. } | Self::PrctlStrict)
-    }
-
-    pub(crate) fn describe(self) -> String {
-        match self {
-            Self::PrctlFilter => "prctl(PR_SET_SECCOMP)".to_string(),
-            Self::PrctlStrict => "prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)".to_string(),
-            Self::SeccompFilter { flags: 0 } => {
-                "seccomp(SECCOMP_SET_MODE_FILTER, flags=0)".to_string()
-            }
-            Self::SeccompFilter { flags } => {
-                format!(
-                    "seccomp(SECCOMP_SET_MODE_FILTER, flags={flags:#x} [{}])",
-                    describe_seccomp_flags(flags)
-                )
-            }
-            Self::SeccompStrict { flags: 0 } => {
-                "seccomp(SECCOMP_SET_MODE_STRICT, flags=0)".to_string()
-            }
-            Self::SeccompStrict { flags } => {
-                format!("seccomp(SECCOMP_SET_MODE_STRICT, flags={flags:#x})")
-            }
-        }
-    }
-}
-
-#[allow(clippy::unnecessary_cast)]
-pub(crate) const fn seccomp_flag_u32(flag: libc::c_ulong) -> u32 {
-    flag as u32
-}
-
-pub(crate) fn describe_seccomp_flags(flags: u32) -> String {
-    let mut names = Vec::new();
-    let mut known_mask = 0u32;
-
-    let known = [
-        (seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC), "TSYNC"),
-        (seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_LOG), "LOG"),
-        (
-            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_SPEC_ALLOW),
-            "SPEC_ALLOW",
-        ),
-        (
-            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER),
-            "NEW_LISTENER",
-        ),
-        (
-            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_TSYNC_ESRCH),
-            "TSYNC_ESRCH",
-        ),
-        (
-            seccomp_flag_u32(libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV),
-            "WAIT_KILLABLE_RECV",
-        ),
-    ];
-
-    for (bit, name) in known {
-        known_mask |= bit;
-        if flags & bit != 0 {
-            names.push(name.to_string());
-        }
-    }
-
-    let unknown = flags & !known_mask;
-    if unknown != 0 {
-        names.push(format!("unknown={unknown:#x}"));
-    }
-
-    if names.is_empty() {
-        "none".to_string()
-    } else {
-        names.join(", ")
-    }
 }

@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
+mod fixtures;
 
 fn build_fixture(name: &str) -> PathBuf {
     build_fixture_with_flags(name, &[])
@@ -13,24 +11,14 @@ fn build_fixture_with_flags(name: &str, flags: &[&str]) -> PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let output_dir = repo_root().join("target").join("ptrace-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-
-    let source = repo_root()
-        .join("tests")
-        .join("fixtures")
-        .join(format!("{name}.c"));
     let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let binary = output_dir.join(format!("{name}-{}-{unique}", std::process::id()));
+    fixtures::compile(&fixtures::source(name), &format!("{name}-{unique}"), flags)
+        .unwrap_or_else(|| panic!("failed to build {name}"))
+}
 
-    let mut command = Command::new("cc");
-    command.arg(&source).arg("-o").arg(&binary);
-    command.args(flags);
-
-    let status = command.status().unwrap();
-    assert!(status.success(), "failed to compile fixture {name}");
-
-    binary
+fn filters() -> &'static Path {
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY.get_or_init(|| build_fixture("seccomp_filters"))
 }
 
 fn run_syscage_with_flags(binary: &Path, flags: &[&str], extra_args: &[&str]) -> String {
@@ -56,12 +44,13 @@ fn run_syscage(binary: &Path, extra_args: &[&str]) -> String {
     run_syscage_with_flags(binary, &[], extra_args)
 }
 
-fn run_syscage_failure(binary: &Path, flags: &[&str]) -> String {
+fn run_syscage_failure(binary: &Path, flags: &[&str], args: &[&str]) -> String {
     let syscage = env!("CARGO_BIN_EXE_syscage");
     let output = Command::new(syscage)
         .arg("trace")
         .args(flags)
         .arg(binary)
+        .args(args)
         .output()
         .unwrap();
 
@@ -152,6 +141,14 @@ fn decide_ptrace_gate(permitted: bool, required: bool) -> PtraceGate {
     }
 }
 
+macro_rules! require_ptrace {
+    () => {
+        if !require_ptrace_or_skip(std::thread::current().name().unwrap_or("trace")) {
+            return;
+        }
+    };
+}
+
 fn require_ptrace_or_skip(test_name: &str) -> bool {
     let permitted = ptrace_is_permitted();
     let required = ptrace_required_by_env();
@@ -179,9 +176,7 @@ fn ptrace_gate_enforces_required_mode_and_reports_skips() {
 
 #[test]
 fn argv0_is_preserved_for_tracee() {
-    if !require_ptrace_or_skip("argv0_is_preserved_for_tracee") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("argv_probe");
     let output = run_syscage(&fixture, &["marker"]);
 
@@ -192,11 +187,8 @@ fn argv0_is_preserved_for_tracee() {
 
 #[test]
 fn prctl_filter_is_detected() {
-    if !require_ptrace_or_skip("prctl_filter_is_detected") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_prctl_allow");
-    let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
+    require_ptrace!();
+    let output = run_syscage_with_flags(filters(), &["-v"], &[]);
 
     assert!(output.contains("prctl(PR_SET_SECCOMP)"));
     assert!(output.contains("return KILL_PROCESS"));
@@ -206,11 +198,8 @@ fn prctl_filter_is_detected() {
 
 #[test]
 fn seccomp_flags_are_reported() {
-    if !require_ptrace_or_skip("seccomp_flags_are_reported") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_tsync_allow");
-    let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
+    require_ptrace!();
+    let output = run_syscage_with_flags(filters(), &["-v"], &["tsync"]);
 
     assert!(output.contains("flags=0x1 [TSYNC]"));
     assert!(output.contains("Status: loaded"));
@@ -218,9 +207,7 @@ fn seccomp_flags_are_reported() {
 
 #[test]
 fn poisoned_padding_does_not_break_program_length_parsing() {
-    if !require_ptrace_or_skip("poisoned_padding_does_not_break_program_length_parsing") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_padding_poison");
     let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
 
@@ -231,11 +218,8 @@ fn poisoned_padding_does_not_break_program_length_parsing() {
 
 #[test]
 fn jset_and_errno_are_decoded() {
-    if !require_ptrace_or_skip("jset_and_errno_are_decoded") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_jset_errno");
-    let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
+    require_ptrace!();
+    let output = run_syscage_with_flags(filters(), &["-v"], &["jset"]);
 
     assert!(output.contains("if ((A & 0x40000000) == 0) goto 0003"));
     assert!(output.contains("return ERRNO(1) [EPERM]"));
@@ -244,11 +228,8 @@ fn jset_and_errno_are_decoded() {
 
 #[test]
 fn rejected_seccomp_filter_reports_failure_status() {
-    if !require_ptrace_or_skip("rejected_seccomp_filter_reports_failure_status") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_invalid_filter");
-    let output = run_syscage(&fixture, &[]);
+    require_ptrace!();
+    let output = run_syscage(filters(), &["invalid"]);
 
     assert!(!output.contains("Default:"));
     assert!(output.contains("Status: failed (EINVAL"));
@@ -257,9 +238,7 @@ fn rejected_seccomp_filter_reports_failure_status() {
 
 #[test]
 fn forked_child_seccomp_filter_is_detected() {
-    if !require_ptrace_or_skip("forked_child_seccomp_filter_is_detected") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_fork_child");
     let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
 
@@ -271,9 +250,7 @@ fn forked_child_seccomp_filter_is_detected() {
 
 #[test]
 fn thread_seccomp_filter_is_detected() {
-    if !require_ptrace_or_skip("thread_seccomp_filter_is_detected") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture_with_flags("seccomp_thread", &["-pthread"]);
     let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
 
@@ -285,9 +262,7 @@ fn thread_seccomp_filter_is_detected() {
 
 #[test]
 fn strict_mode_seccomp_is_detected() {
-    if !require_ptrace_or_skip("strict_mode_seccomp_is_detected") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_strict");
     let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
 
@@ -298,18 +273,15 @@ fn strict_mode_seccomp_is_detected() {
 
 #[test]
 fn trace_stops_after_filter_by_default_and_supports_keep_running() {
-    if !require_ptrace_or_skip("trace_stops_after_filter_by_default_and_supports_keep_running") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_prctl_allow");
+    require_ptrace!();
 
-    let default_output = run_syscage_with_flags(&fixture, &["-v"], &[]);
+    let default_output = run_syscage_with_flags(filters(), &["-v"], &[]);
     assert!(default_output.contains("prctl(PR_SET_SECCOMP)"));
     assert!(default_output.contains("Status: loaded"));
     assert!(default_output.contains("Stopping tracee after filter installation"));
     assert!(!default_output.contains("installed via prctl"));
 
-    let keep_running_output = run_syscage_with_flags(&fixture, &["-kv"], &[]);
+    let keep_running_output = run_syscage_with_flags(filters(), &["-kv"], &[]);
     assert!(keep_running_output.contains("prctl(PR_SET_SECCOMP)"));
     assert!(keep_running_output.contains("Status: loaded"));
     assert!(!keep_running_output.contains("Stopping tracee after filter installation"));
@@ -318,9 +290,7 @@ fn trace_stops_after_filter_by_default_and_supports_keep_running() {
 
 #[test]
 fn multi_filter_program_captures_all_filters_with_keep_running() {
-    if !require_ptrace_or_skip("multi_filter_program_captures_all_filters_with_keep_running") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_multi_filter");
 
     let default_output = run_syscage_with_flags(&fixture, &["-v"], &[]);
@@ -341,11 +311,8 @@ fn multi_filter_program_captures_all_filters_with_keep_running() {
 
 #[test]
 fn seccomp_syscall_strict_mode_is_detected() {
-    if !require_ptrace_or_skip("seccomp_syscall_strict_mode_is_detected") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_syscall_strict");
-    let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
+    require_ptrace!();
+    let output = run_syscage_with_flags(&build_fixture("seccomp_strict"), &["-v"], &["syscall"]);
 
     assert!(output.contains("seccomp(SECCOMP_SET_MODE_STRICT, flags=0)"));
     assert!(output.contains("Mode: strict"));
@@ -354,11 +321,8 @@ fn seccomp_syscall_strict_mode_is_detected() {
 
 #[test]
 fn complex_bpf_program_is_disassembled_accurately() {
-    if !require_ptrace_or_skip("complex_bpf_program_is_disassembled_accurately") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_complex_bpf");
-    let output = run_syscage_with_flags(&fixture, &["-v"], &[]);
+    require_ptrace!();
+    let output = run_syscage_with_flags(filters(), &["-v"], &["complex"]);
 
     assert!(output.contains("A = args[0]_low"));
     assert!(output.contains("M[0] = A"));
@@ -371,33 +335,33 @@ fn complex_bpf_program_is_disassembled_accurately() {
 
 #[test]
 fn trace_color_controls_ansi_output() {
-    if !require_ptrace_or_skip("trace_color_controls_ansi_output") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_prctl_allow");
+    require_ptrace!();
 
     // Piped stdout defaults to plain text without ANSI escapes.
-    let piped = run_syscage(&fixture, &[]);
+    let piped = run_syscage(filters(), &[]);
     assert!(!piped.contains('\u{1b}'));
 
-    let colored = run_syscage_with_flags(&fixture, &["-v", "--color", "always"], &[]);
+    let colored = run_syscage_with_flags(filters(), &["-v", "--color", "always"], &[]);
     assert!(colored.contains("\u{1b}[1;36m  Filter 1"));
     assert!(colored.contains("\u{1b}[31mreturn KILL_PROCESS\u{1b}[0m"));
     assert!(colored.contains("\u{1b}[32mreturn ALLOW\u{1b}[0m"));
     assert!(colored.contains("Status: \u{1b}[32mloaded\u{1b}[0m"));
 
-    let no_color = run_syscage_with_flags(&fixture, &["--no-color"], &[]);
+    let no_color = run_syscage_with_flags(filters(), &["--no-color"], &[]);
     assert!(!no_color.contains('\u{1b}'));
 }
 
 #[test]
 fn trace_json_outputs_structured_events_without_tracee_stdout_noise() {
-    if !require_ptrace_or_skip("trace_json_outputs_structured_events_without_tracee_stdout_noise") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_prctl_allow");
-    let args = ["quoted \"arg\"", "line\nbreak", "path\\name", "中文"];
-    let output = run_syscage_with_flags(&fixture, &["--json", "--keep-running"], &args);
+    require_ptrace!();
+    let args = [
+        "prctl",
+        "quoted \"arg\"",
+        "line\nbreak",
+        "path\\name",
+        "中文",
+    ];
+    let output = run_syscage_with_flags(filters(), &["--json", "--keep-running"], &args);
     let report: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert!(!output.contains("installed via prctl"));
     assert_eq!(report["args"], serde_json::json!(args));
@@ -418,19 +382,14 @@ fn trace_json_outputs_structured_events_without_tracee_stdout_noise() {
 
 #[test]
 fn trace_timeout_aborts_hanging_tracee() {
-    if !require_ptrace_or_skip("trace_timeout_aborts_hanging_tracee") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_sleep_hang");
-    let stderr = run_syscage_failure(&fixture, &["--timeout", "1"]);
+    require_ptrace!();
+    let stderr = run_syscage_failure(Path::new("/bin/sleep"), &["--timeout", "1"], &["--", "10"]);
     assert!(stderr.contains("tracing timed out after 1s"));
 }
 
 #[test]
 fn trace_json_preserves_installs_on_timeout() {
-    if !require_ptrace_or_skip("trace_json_preserves_installs_on_timeout") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture_with_flags("seccomp_fork_child", &["-DWAIT_AFTER_INSTALL"]);
     let output = Command::new(env!("CARGO_BIN_EXE_syscage"))
         .args(["trace", "-kj", "-t", "1"])
@@ -452,11 +411,9 @@ fn trace_json_preserves_installs_on_timeout() {
 
 #[test]
 fn trace_missing_binary_reports_errno() {
-    if !require_ptrace_or_skip("trace_missing_binary_reports_errno") {
-        return;
-    }
-    let missing = repo_root().join("target").join("definitely-missing-binary");
-    let stderr = run_syscage_failure(&missing, &[]);
+    require_ptrace!();
+    let missing = fixtures::output_dir().join("definitely-missing-binary");
+    let stderr = run_syscage_failure(&missing, &[], &[]);
     assert!(stderr.contains("execvp failed (errno=2)"));
 }
 
@@ -497,9 +454,7 @@ fn tsync_conflict_is_reported_as_failed_with_tid_and_subsequent_retry_succeeds()
 
 #[test]
 fn seccomp_and_prctl_dirty_upper32_bits_are_still_detected() {
-    if !require_ptrace_or_skip("seccomp_and_prctl_dirty_upper32_bits_are_still_detected") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_dirty_upper32");
     let output = run_syscage_with_flags(&fixture, &["-kv"], &[]);
 
@@ -516,9 +471,7 @@ fn seccomp_and_prctl_dirty_upper32_bits_are_still_detected() {
 
 #[test]
 fn non_main_thread_exec_cleans_former_tid_and_traces_new_image() {
-    if !require_ptrace_or_skip("non_main_thread_exec_cleans_former_tid_and_traces_new_image") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture_with_flags("seccomp_thread_exec", &["-pthread"]);
     let output = run_syscage_with_flags(&fixture, &["-kv"], &[]);
 
@@ -532,9 +485,7 @@ fn non_main_thread_exec_cleans_former_tid_and_traces_new_image() {
 
 #[test]
 fn group_stop_waits_for_sigcont_before_resuming_tracee() {
-    if !require_ptrace_or_skip("group_stop_waits_for_sigcont_before_resuming_tracee") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_group_stop");
     let output = run_syscage_with_flags(&fixture, &["-kv"], &[]);
 
@@ -557,11 +508,8 @@ fn group_stop_waits_for_sigcont_before_resuming_tracee() {
 
 #[test]
 fn signal_killed_tracee_cleans_up_and_reports_signal() {
-    if !require_ptrace_or_skip("signal_killed_tracee_cleans_up_and_reports_signal") {
-        return;
-    }
-    let fixture = build_fixture("seccomp_signal_exit");
-    let output = run_syscage_with_flags(&fixture, &["--keep-running"], &[]);
+    require_ptrace!();
+    let output = run_syscage_with_flags(filters(), &["--keep-running"], &["signal"]);
 
     assert!(output.contains("Status: failed (EINVAL"));
     assert!(output.contains("Child killed by SIGUSR1"));
@@ -569,9 +517,7 @@ fn signal_killed_tracee_cleans_up_and_reports_signal() {
 
 #[test]
 fn zero_timeout_disables_timer() {
-    if !require_ptrace_or_skip("zero_timeout_disables_timer") {
-        return;
-    }
+    require_ptrace!();
     let syscage = env!("CARGO_BIN_EXE_syscage");
     let output = Command::new(syscage)
         .args(["trace", "--timeout", "0", "/bin/true"])
@@ -582,9 +528,7 @@ fn zero_timeout_disables_timer() {
 
 #[test]
 fn summary_views_count_shared_actions_and_keep_conditional_calls_separate() {
-    if !require_ptrace_or_skip("summary_views") {
-        return;
-    }
+    require_ptrace!();
     let fixture = build_fixture("seccomp_summary");
     let full = run_syscage(&fixture, &[]);
     let compact = run_syscage_with_flags(&fixture, &["-q"], &[]);
@@ -672,18 +616,11 @@ fn summary_views_count_shared_actions_and_keep_conditional_calls_separate() {
 
 #[test]
 fn filter_reports_keep_layers_separate_and_rejected_rules_out_of_policy() {
-    if !require_ptrace_or_skip("filter_reports") {
-        return;
-    }
-    let report = |sample: &str| -> serde_json::Value {
-        serde_json::from_str(&run_syscage_with_flags(
-            &build_fixture(sample),
-            &["-kj"],
-            &[],
-        ))
-        .unwrap()
+    require_ptrace!();
+    let report = |sample: &Path, args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&run_syscage_with_flags(sample, &["-kj"], args)).unwrap()
     };
-    let multi = report("seccomp_multi_filter");
+    let multi = report(&build_fixture("seccomp_multi_filter"), &[]);
     let layers = multi["filters"].as_array().unwrap();
     assert_eq!(layers.len(), 2);
     assert_eq!(layers[0]["analysis"]["groups"], serde_json::json!({}));
@@ -692,23 +629,21 @@ fn filter_reports_keep_layers_separate_and_rejected_rules_out_of_policy() {
         libc::SYS_ptrace
     );
     assert_eq!(layers[1]["analysis"]["status"], "complete");
-    let rejected = report("seccomp_invalid_filter");
+    let rejected = report(filters(), &["invalid"]);
     assert_eq!(rejected["filters"][0]["status"], "failed");
     assert_eq!(rejected["filters"][0]["analysis"], serde_json::Value::Null);
-    let complex = report("seccomp_complex_bpf");
+    let complex = report(filters(), &["complex"]);
     assert_eq!(complex["filters"][0]["analysis"]["status"], "unsupported");
     assert!(complex["filters"][0]["analysis"]["default_action"].is_null());
 }
 
 #[test]
 fn trace_output_failure_terminates_the_waiting_target_without_panicking() {
-    if !require_ptrace_or_skip("trace_output_failure") {
-        return;
-    }
-    let fixture = build_fixture_with_flags("seccomp_prctl_allow", &["-DWAIT_AFTER_INSTALL"]);
+    require_ptrace!();
     let output = Command::new(env!("CARGO_BIN_EXE_syscage"))
         .args(["trace", "-qk", "-t", "2"])
-        .arg(fixture)
+        .arg(filters())
+        .args(["--", "wait"])
         .stdout(
             std::fs::OpenOptions::new()
                 .write(true)

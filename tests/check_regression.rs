@@ -3,46 +3,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use syscage::strip_ansi;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
+mod fixtures;
+use fixtures::{compile, output_dir, source};
 
 fn build_fixture(name: &str, flags: &[&str]) -> PathBuf {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-
-    let source = repo_root()
-        .join("tests")
-        .join("fixtures")
-        .join("check_probe.c");
-    let binary = output_dir.join(name);
-
-    let mut command = Command::new("cc");
-    command.arg(&source).arg("-o").arg(&binary);
-    command.args(flags);
-
-    let status = command.status().unwrap();
-    assert!(status.success(), "failed to compile fixture {name}");
-
-    binary
+    compile(&source("check_probe"), name, flags).unwrap_or_else(|| panic!("failed to build {name}"))
 }
 
 fn build_source_fixture(name: &str, source_code: &str, flags: &[&str]) -> PathBuf {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
+    let path = write_fixture_file(&format!("{name}.c"), source_code.as_bytes());
+    compile(&path, name, flags).unwrap_or_else(|| panic!("failed to build {name}"))
+}
 
-    let source = output_dir.join(format!("{name}.c"));
-    let binary = output_dir.join(name);
-    std::fs::write(&source, source_code).unwrap();
-
-    let mut command = Command::new("cc");
-    command.arg(&source).arg("-o").arg(&binary);
-    command.args(flags);
-
-    let status = command.status().unwrap();
-    assert!(status.success(), "failed to compile fixture {name}");
-
-    binary
+fn cet_fixture(name: &str) -> Option<PathBuf> {
+    compile(
+        &source("check_probe"),
+        name,
+        &["-O2", "-fcf-protection=full", "-mshstk"],
+    )
 }
 
 fn expected_host_arch() -> &'static str {
@@ -102,10 +80,7 @@ fn run_check_failure(path: &Path) -> String {
 }
 
 fn write_fixture_file(name: &str, data: &[u8]) -> PathBuf {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-
-    let path = output_dir.join(name);
+    let path = output_dir().join(name);
     std::fs::write(&path, data).unwrap();
     path
 }
@@ -299,27 +274,9 @@ fn stripped_binary_is_reported() {
 
 #[test]
 fn cet_enabled_binary_reports_shstk_and_ibt_when_toolchain_supports_it() {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-    let binary = output_dir.join("cet-enabled");
-    let source = repo_root()
-        .join("tests")
-        .join("fixtures")
-        .join("check_probe.c");
-
-    let status = Command::new("cc")
-        .arg(&source)
-        .arg("-O2")
-        .arg("-fcf-protection=full")
-        .arg("-mshstk")
-        .arg("-o")
-        .arg(&binary)
-        .status()
-        .unwrap();
-
-    if !status.success() {
+    let Some(binary) = cet_fixture("cet-enabled") else {
         return;
-    }
+    };
 
     let report = parse_report(&run_check(&binary));
     assert_eq!(report.get("IBT").unwrap(), "Marked");
@@ -364,29 +321,20 @@ fn fake_fortify_symbol_does_not_trigger_enabled_report() {
 
 #[test]
 fn explicit_no_cet_flags_report_disabled_features() {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-    let source = output_dir.join("no-cet.c");
-    let binary = output_dir.join("no-cet");
-    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
-
-    let status = Command::new("cc")
-        .arg(&source)
-        .args([
+    let Some(binary) = compile(
+        &write_fixture_file("no-cet.c", b"int main(void) { return 0; }\n"),
+        "no-cet",
+        &[
             "-O0",
             "-fcf-protection=none",
             "-mno-shstk",
             "-fno-stack-protector",
             "-no-pie",
             "-Wl,-z,norelro",
-        ])
-        .arg("-o")
-        .arg(&binary)
-        .status()
-        .unwrap();
-    if !status.success() {
+        ],
+    ) else {
         return;
-    }
+    };
 
     let report = parse_report(&run_check(&binary));
     assert!(matches!(
@@ -532,26 +480,9 @@ fn static_stripped_binary_reports_unknown_canary_and_fortify() {
 
 #[test]
 fn sectionless_elf_still_detects_cet_from_pt_note() {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-    let binary = output_dir.join("cet-pt-note-src");
-    let source = repo_root()
-        .join("tests")
-        .join("fixtures")
-        .join("check_probe.c");
-
-    let status = Command::new("cc")
-        .arg(&source)
-        .arg("-O2")
-        .arg("-fcf-protection=full")
-        .arg("-mshstk")
-        .arg("-o")
-        .arg(&binary)
-        .status()
-        .unwrap();
-    if !status.success() {
+    let Some(binary) = cet_fixture("cet-pt-note-src") else {
         return;
-    }
+    };
 
     let mut bytes = std::fs::read(&binary).unwrap();
     // Wipe ELF64 section header table pointer and counts: e_shoff (0x28..0x30), e_shentsize/e_shnum/e_shstrndx (0x3a..0x40)
@@ -632,7 +563,7 @@ fn piped_stdout_disables_color_by_default_and_supports_json() {
 
 #[test]
 fn non_regular_file_is_rejected_before_reading() {
-    let stderr = run_check_failure(&repo_root());
+    let stderr = run_check_failure(&output_dir());
     assert!(stderr.contains("is not a regular file"));
 }
 
@@ -647,10 +578,7 @@ fn cli_version_matches_cargo_package_version() {
 
 #[test]
 fn check_supports_multi_file_and_recursive_directory_scan() {
-    let scan_root = repo_root()
-        .join("target")
-        .join("check-fixtures")
-        .join(format!("batch-scan-{}", std::process::id()));
+    let scan_root = output_dir().join(format!("batch-scan-{}", std::process::id()));
     let nested = scan_root.join("nested");
     let _ = std::fs::remove_dir_all(&scan_root);
     std::fs::create_dir_all(&nested).unwrap();
@@ -696,42 +624,13 @@ fn check_supports_multi_file_and_recursive_directory_scan() {
 
 #[test]
 fn aarch64_pac_and_bti_are_detected_from_gnu_property_note() {
-    // Minimal ELF64 AArch64 with a single PT_NOTE containing NT_GNU_PROPERTY_TYPE_0
-    // and GNU_PROPERTY_AARCH64_FEATURE_1_AND = BTI (1) | PAC (2) = 3.
-    let mut note_bytes = Vec::new();
-    note_bytes.extend_from_slice(&4u32.to_le_bytes()); // n_namesz ("GNU\0")
-    note_bytes.extend_from_slice(&16u32.to_le_bytes()); // n_descsz (property header + u32 + 4B pad)
-    note_bytes.extend_from_slice(&5u32.to_le_bytes()); // NT_GNU_PROPERTY_TYPE_0
-    note_bytes.extend_from_slice(b"GNU\0");
-    note_bytes.extend_from_slice(&0xc000_0000u32.to_le_bytes()); // GNU_PROPERTY_AARCH64_FEATURE_1_AND
-    note_bytes.extend_from_slice(&4u32.to_le_bytes()); // pr_datasz
-    note_bytes.extend_from_slice(&3u32.to_le_bytes()); // BTI | PAC
-    note_bytes.extend_from_slice(&0u32.to_le_bytes()); // 8-byte alignment padding
-
-    let note_offset = 0x40 + 0x38;
-    let mut data = vec![0u8; note_offset];
-    data[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-    data[4] = 2; // ELFCLASS64
-    data[5] = 1; // ELFDATA2LSB
-    data[6] = 1; // EV_CURRENT
-    data[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    data[0x12..0x14].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
-    data[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    data[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
-    data[0x34..0x36].copy_from_slice(&0x40u16.to_le_bytes()); // e_ehsize
-    data[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes()); // e_phentsize
-    data[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-
-    let ph = &mut data[0x40..0x78];
-    ph[0x00..0x04].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
-    ph[0x04..0x08].copy_from_slice(&4u32.to_le_bytes()); // PF_R
-    ph[0x08..0x10].copy_from_slice(&(note_offset as u64).to_le_bytes()); // p_offset
-    ph[0x20..0x28].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes()); // p_filesz
-    ph[0x28..0x30].copy_from_slice(&(note_bytes.len() as u64).to_le_bytes()); // p_memsz
-    ph[0x30..0x38].copy_from_slice(&8u64.to_le_bytes()); // p_align
-
-    data.extend_from_slice(&note_bytes);
-    let path = write_fixture_file("aarch64-pac-bti.bin", &data);
+    let note = build_gnu_property_note(0xc000_0000, &3u32.to_le_bytes());
+    let path = write_elf64_with_gnu_property_layout(
+        "aarch64-pac-bti.bin",
+        183,
+        &note,
+        GnuPropertyLayout::OnlyPtNote,
+    );
     let report = check_report(&path);
 
     assert_eq!(report.get("Arch").unwrap(), "aarch64-64-little");
@@ -1033,10 +932,7 @@ fn feature_marker_states_are_consistent_between_terminal_and_json() {
 
 #[test]
 fn recursive_batch_scan_continues_past_corrupted_elf_and_reports_valid_entries() {
-    let scan_root = repo_root()
-        .join("target")
-        .join("check-fixtures")
-        .join(format!("resilient-scan-{}", std::process::id()));
+    let scan_root = output_dir().join(format!("resilient-scan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scan_root);
     std::fs::create_dir_all(&scan_root).unwrap();
 
@@ -1071,9 +967,7 @@ fn recursive_batch_scan_continues_past_corrupted_elf_and_reports_valid_entries()
 
 #[test]
 fn fifo_named_pipe_is_rejected_without_blocking() {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-    let fifo_path = output_dir.join(format!("nonblocking-{}.fifo", std::process::id()));
+    let fifo_path = output_dir().join(format!("nonblocking-{}.fifo", std::process::id()));
     let _ = std::fs::remove_file(&fifo_path);
 
     let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
@@ -1086,36 +980,25 @@ fn fifo_named_pipe_is_rejected_without_blocking() {
 
 #[test]
 fn static_pie_binary_reports_canary_and_fortify_accurately() {
-    let output_dir = repo_root().join("target").join("check-fixtures");
-    std::fs::create_dir_all(&output_dir).unwrap();
-    let binary = output_dir.join("static-pie-hardened");
-    let source = repo_root()
-        .join("tests")
-        .join("fixtures")
-        .join("check_probe.c");
-
-    let status = Command::new("cc")
-        .arg(&source)
-        .args([
+    let Some(binary) = compile(
+        &source("check_probe"),
+        "static-pie-hardened",
+        &[
             "-O2",
             "-D_FORTIFY_SOURCE=2",
             "-fstack-protector-all",
             "-static-pie",
-        ])
-        .arg("-o")
-        .arg(&binary)
-        .status()
-        .unwrap();
-    if !status.success() {
+        ],
+    ) else {
         return;
-    }
+    };
 
     let report = check_report(&binary);
     assert_eq!(report.get("PIE").unwrap(), "Enabled");
     assert_eq!(report.get("Canary").unwrap(), "Enabled");
     assert_eq!(report.get("FORTIFY").unwrap(), "Enabled");
 
-    let stripped = output_dir.join("static-pie-stripped");
+    let stripped = output_dir().join("static-pie-stripped");
     std::fs::copy(&binary, &stripped).unwrap();
     let strip_status = Command::new("strip").arg(&stripped).status().unwrap();
     assert!(strip_status.success(), "failed to strip static-pie fixture");
@@ -1147,9 +1030,7 @@ fn compact_check_hides_unrelated_features_but_json_and_verbose_keep_them() {
 #[test]
 fn recursive_scan_reports_unreadable_files_but_ignores_short_files() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = repo_root()
-        .join("target/check-fixtures")
-        .join(format!("permissions-{}", std::process::id()));
+    let dir = output_dir().join(format!("permissions-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let unreadable = dir.join("unreadable");
     std::fs::copy("/bin/true", &unreadable).unwrap();

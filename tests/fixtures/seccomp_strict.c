@@ -2,11 +2,15 @@
 
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-int main(void) {
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT) != 0) {
+int main(int argc, char **argv) {
+    int via_syscall = argc > 1 && !strcmp(argv[1], "syscall");
+    long result = via_syscall ? syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 0, NULL)
+                              : prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT);
+    if (result != 0) {
         return 1;
     }
 

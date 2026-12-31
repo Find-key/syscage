@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - "*"
+      - "v*"
 
 permissions:
   contents: write
@@ -16,8 +16,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -31,42 +29,46 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
         env:
           SYSCAGE_REQUIRE_PTRACE: "1"
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Package release artifacts
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          VERSION="$(target/release/syscage --version | cut -d' ' -f2)"
+          if [ "$TAG_NAME" != "v$VERSION" ]; then
+            echo "Tag $TAG_NAME does not match binary version $VERSION" >&2
+            exit 1
+          fi
           mkdir -p dist
-          cp target/release/syscage dist/syscage
-          tar -C dist -czf "dist/syscage-${TAG_NAME}-linux-x86_64.tar.gz" syscage
-          (cd dist && sha256sum "syscage-${TAG_NAME}-linux-x86_64.tar.gz" > "syscage-${TAG_NAME}-linux-x86_64.tar.gz.sha256")
-
-          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG_NAME}^" 2>/dev/null || true)"
-          {
-            echo "## Changes in ${TAG_NAME}"
-            echo ""
-            if [ -n "${PREV_TAG}" ]; then
-              git log "${PREV_TAG}..${TAG_NAME}" --no-merges --pretty=format:"- %s (%h)"
-            else
-              git log "${TAG_NAME}" --no-merges --pretty=format:"- %s (%h)"
-            fi
-            echo ""
-          } > dist/release-notes.md
+          ARCHIVE="syscage-$TAG_NAME-linux-x86_64.tar.gz"
+          tar -C target/release -czf "dist/$ARCHIVE" syscage
+          (cd dist && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256" && sha256sum -c "$ARCHIVE.sha256")
+          awk -v tag="$TAG_NAME" '
+            /^## / { if (found) exit; found = ($2 == tag) }
+            found { print }
+            found && NF && $1 != "##" { body = 1 }
+            END { if (!body) exit 1 }
+          ' CHANGELOG.md > dist/release-notes.md
+          SMOKE_DIR="$(mktemp -d -p "$RUNNER_TEMP")"
+          tar -C "$SMOKE_DIR" -xzf "dist/$ARCHIVE" syscage
+          test "$("$SMOKE_DIR/syscage" --version)" = "syscage $VERSION"
+          "$SMOKE_DIR/syscage" check -j "$SMOKE_DIR/syscage" > "$SMOKE_DIR/check.json"
+          jq -e '.arch.machine == "x86_64"' "$SMOKE_DIR/check.json"
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/release-notes.md
-          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/syscage-*.tar.gz
             dist/syscage-*.tar.gz.sha256

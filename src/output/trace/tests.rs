@@ -287,6 +287,8 @@ fn policy_rows_wrap_and_align_with_or_without_color() {
             condition: None,
         }],
     );
+    let wrapped = super::call_rows(&analysis, false, false, 32, false);
+    assert!(wrapped.lines().all(|line| line == line.trim_end()));
     let wide = super::call_rows(&analysis, false, false, 68, false);
     assert_eq!(
         crate::strip_ansi(&super::call_rows(&analysis, false, true, 68, false)),
@@ -338,5 +340,44 @@ fn branch_details_preserve_true_and_false_edges_and_argument_width() {
 fn unknown_errno_keeps_its_number_in_both_views() {
     for verbose in [false, true] {
         assert_eq!(super::detail("errno", Some(65535), verbose), " → 65535");
+    }
+}
+
+#[test]
+fn narrow_policy_wraps_conditions_and_unresolved_numbers_without_losing_fields() {
+    use crate::seccomp::{analysis::summarize, disassemble_rules};
+    let rules = [
+        (BPF_LD_W_ABS, 0, 0, 0),
+        (BPF_JMP_JEQ_K, 0, 3, 1),
+        (BPF_LD_W_ABS, 0, 0, 16),
+        (BPF_JMP_JEQ_K, 0, 1, 1),
+        (BPF_RET_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        (BPF_RET_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+    ]
+    .map(|(code, jt, jf, k)| SockFilter { code, jt, jf, k });
+    let decoded = disassemble_rules(&rules, Some(X86_64));
+    let mut analysis = summarize(&decoded, X86_64);
+    for compact in [false, true] {
+        if compact {
+            analysis.unresolved.extend(4..14);
+        }
+        for width in 32..=68 {
+            let render =
+                |color| super::policy(&analysis, &decoded, "x86_64", compact, color, width, false);
+            let plain = render(false);
+            assert_eq!(plain, crate::strip_ansi(&render(true)));
+            assert!(
+                plain
+                    .lines()
+                    .all(|l| l.chars().count() <= width && l == l.trim_end()),
+                "{width}: {plain}"
+            );
+            assert!(plain.contains("Partial") && plain.contains("KILL_PROCESS"));
+            if compact {
+                assert!(plain.contains("0010") && plain.contains('…'));
+            } else {
+                assert!(plain.contains("args[0]_low == 0x1"));
+            }
+        }
     }
 }

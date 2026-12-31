@@ -13,12 +13,34 @@ pub(crate) enum Format {
 
 fn heading(title: &str, color: bool, width: usize) -> String {
     let bar = "─".repeat(width.saturating_sub(title.chars().count() + 3));
-    let line = format!("  {title} {bar}");
+    let line = if bar.is_empty() {
+        format!("  {title}")
+    } else {
+        format!("  {title} {bar}")
+    };
     if color {
         format!("{}{line}{}", color::BOLD_CYAN, color::RESET)
     } else {
         line
     }
+}
+
+fn summary_line(fields: &[&str], width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for field in fields.iter().filter(|f| !f.is_empty()) {
+        let len = color::strip_ansi(field).chars().count();
+        if used > 0 && used + 3 + len > width {
+            out.push('\n');
+            used = 0;
+        }
+        let separator = if used == 0 { "  " } else { " · " };
+        out.push_str(separator);
+        out.push_str(field);
+        used += separator.chars().count() + len;
+    }
+    out.push('\n');
+    out
 }
 
 fn width() -> usize {

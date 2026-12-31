@@ -33,12 +33,15 @@ fn format_report(report: &ElfReport, use_color: bool, verbose: bool, width: usiz
         Status::Unknown => "Stripping unknown",
     };
     if !verbose {
-        writeln!(
-            out,
-            "  {} · {}-bit · {} endian · {stripped}",
-            report.arch.machine, report.arch.bits, report.arch.endian
-        )
-        .unwrap();
+        out.push_str(&super::summary_line(
+            &[
+                report.arch.machine,
+                &format!("{}-bit", report.arch.bits),
+                &format!("{} endian", report.arch.endian),
+                stripped,
+            ],
+            width,
+        ));
     } else {
         writeln!(out, "\n{}", super::heading("Binary", use_color, width)).unwrap();
         writeln!(out, "    {:<14} {}", "Arch:", report.arch).unwrap();
@@ -73,7 +76,11 @@ fn format_report(report: &ElfReport, use_color: bool, verbose: bool, width: usiz
             write!(out, "    {}", row[0]).unwrap();
             if let [left, right] = row {
                 let used = super::color::strip_ansi(left).chars().count();
-                if used > 30 || 36 + super::color::strip_ansi(right).chars().count() > width {
+                if left.contains('\n')
+                    || right.contains('\n')
+                    || used > 30
+                    || 36 + super::color::strip_ansi(right).chars().count() > width
+                {
                     out.push_str("\n    ");
                 } else {
                     out.push_str(&" ".repeat(32 - used));
@@ -99,7 +106,15 @@ fn format_report(report: &ElfReport, use_color: bool, verbose: bool, width: usiz
         PieStatus::Disabled => (
             report
                 .pie_base
-                .map(|a| format!("Disabled (base {a:#x})"))
+                .map(|a| {
+                    let base = format!("(base {a:#x})");
+                    let indent = if verbose { 19 } else { 16 };
+                    if indent + 9 + base.len() > width {
+                        format!("Disabled\n      {base}")
+                    } else {
+                        format!("Disabled {base}")
+                    }
+                })
                 .unwrap_or_else(|| "Disabled".to_string()),
             RED,
         ),
@@ -234,6 +249,10 @@ mod tests {
         assert!(colored.contains("SHSTK:         \x1b[33mNot Declared\x1b[0m"));
         let plain = strip_ansi(&colored);
         assert!(plain.contains("PIE:           Disabled (base 0x400000)"));
+        let narrow = format_report(&report, false, false, 32);
+        assert!(narrow.contains("(base 0x400000)"));
+        assert!(narrow.lines().all(|line| line.chars().count() <= 32));
+        assert_eq!(strip_ansi(&format_report(&report, true, false, 32)), narrow);
 
         let json = serde_json::to_string_pretty(&report).unwrap();
         assert!(json.contains("\"shstk\": \"not_declared\""));

@@ -253,8 +253,8 @@ fn call_rows(
         let margin = if compact { "  " } else { "    " };
         let start = margin.len() + label_len + padding;
         let mut indent = if aligned { start } else { margin.len() + 2 };
-        let mut used = start;
-        write!(out, "{margin}{label}{}", " ".repeat(padding)).unwrap();
+        let mut used = start - padding;
+        write!(out, "{margin}{label}").unwrap();
         for (i, call) in calls.iter().enumerate() {
             let name = call
                 .name
@@ -267,7 +267,7 @@ fn call_rows(
             };
             let item = name + &detail(kind, call.data, verbose);
             let len = item.chars().count();
-            let separator = if i == 0 { 0 } else { 2 };
+            let separator = if i == 0 { padding } else { 2 };
             if used + len + separator > width {
                 if indent + len > width {
                     indent = margin.len() + 2;
@@ -275,9 +275,13 @@ fn call_rows(
                 out.push('\n');
                 out.push_str(&" ".repeat(indent));
                 used = indent;
-            } else if i > 0 {
-                out.push_str(", ");
-                used += 2;
+            } else {
+                if i == 0 {
+                    out.push_str(&" ".repeat(padding));
+                } else {
+                    out.push_str(", ");
+                }
+                used += separator;
             }
             out.push_str(&item);
             used += len;
@@ -326,14 +330,20 @@ fn explain_partial(
             .map(str::to_owned)
             .unwrap_or_else(|| format!("#{}", call.nr));
         let test = describe_condition(condition.offset, condition.arch, rule);
-        writeln!(out, "    {pc:04}  {name} · {test}").unwrap();
+        let condition = format!("    {pc:04}  {name} · {test}");
+        if condition.chars().count() <= width {
+            writeln!(out, "{condition}").unwrap();
+        } else {
+            writeln!(out, "    {pc:04}  {name}\n      {test}").unwrap();
+        }
         let yes = branch_target(rules, pc, rule.jt, verbose);
         let no = branch_target(rules, pc, rule.jf, verbose);
         let branches = format!("          true → {yes}    false → {no}");
         if branches.chars().count() <= width {
             writeln!(out, "{branches}").unwrap();
         } else {
-            writeln!(out, "          true  → {yes}\n          false → {no}").unwrap();
+            let pad = if width < 40 { "      " } else { "          " };
+            writeln!(out, "{pad}true  → {yes}\n{pad}false → {no}").unwrap();
         }
         explained.insert(pc);
         shown += 1;
@@ -349,7 +359,11 @@ fn explain_partial(
         let op = rules
             .get(*pc)
             .map_or("unknown instruction", |line| line.comment.as_str());
-        writeln!(out, "    {pc:04}  Unresolved · {op}").unwrap();
+        if 23 + op.chars().count() <= width {
+            writeln!(out, "    {pc:04}  Unresolved · {op}").unwrap();
+        } else {
+            writeln!(out, "    {pc:04}  Unresolved\n      {op}").unwrap();
+        }
     }
     if omitted > 0 {
         writeln!(out, "    … {omitted} more").unwrap();
@@ -377,11 +391,19 @@ fn policy(
         quality
     };
     if compact {
-        write!(out, "  {arch} · Default: {action}").unwrap();
-        if !analysis.unresolved.is_empty() {
-            write!(out, " · {quality}").unwrap();
+        let status = if analysis.unresolved.is_empty() {
+            ""
+        } else {
+            &quality
+        };
+        let default = format!("Default: {action}");
+        let summary = super::summary_line(&[arch, &default, status], width);
+        if summary.lines().count() > 1 && !status.is_empty() {
+            out.push_str(&super::summary_line(&[arch, status], width));
+            writeln!(out, "  {default}").unwrap();
+        } else {
+            out.push_str(&summary);
         }
-        out.push('\n');
     } else if width >= 52 && analysis.default_data.is_none() {
         writeln!(out, "    Default: {action}    Analysis: {quality}").unwrap();
     } else {
@@ -391,19 +413,25 @@ fn policy(
     if !analysis.unresolved.is_empty() && !compact {
         out.push_str(&explain_partial(analysis, rules, width, color, verbose));
     } else if !analysis.unresolved.is_empty() {
-        let lines = analysis
-            .unresolved
-            .iter()
-            .take(8)
-            .map(|n| format!("{n:04}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let more = if analysis.unresolved.len() > 8 {
-            " …"
-        } else {
-            ""
-        };
-        writeln!(out, "  Unresolved at {lines}{more}").unwrap();
+        let prefix = "  Unresolved at";
+        out.push_str(prefix);
+        let mut used = prefix.len();
+        for (i, pc) in analysis.unresolved.iter().take(8).enumerate() {
+            let sep = if i == 0 { " " } else { ", " };
+            if used + sep.len() + 4 > width {
+                out.push_str("\n  ");
+                used = 2;
+            } else {
+                out.push_str(sep);
+                used += sep.len();
+            }
+            write!(out, "{pc:04}").unwrap();
+            used += 4;
+        }
+        if analysis.unresolved.len() > 8 {
+            out.push_str(if used + 2 > width { "\n  …" } else { " …" });
+        }
+        out.push('\n');
     }
     out
 }
